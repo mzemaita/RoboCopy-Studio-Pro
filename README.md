@@ -1,0 +1,80 @@
+<div align="center">
+
+# RoboCopy Studio Pro
+
+**A portable, professional interface for Microsoft Robocopy.**
+
+Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
+with no installer and no command-line syntax to memorise.
+
+![Version](https://img.shields.io/badge/version-1.2.1-0F6CBD)
+![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
+![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
+
+<img src="screenshots/hero.png" alt="RoboCopy Studio Pro job list and job editor" width="100%">
+
+</div>
+
+## Overview
+
+Robocopy is the standard tool for copying, synchronising and migrating files on Windows. It is fast and dependable, but its many switches make it easy to get a job wrong, and a misdirected mirror can delete data.
+
+RoboCopy Studio Pro presents every Robocopy option with a clear name, checks each job as you build it, shows the exact command it will run, and requires a reviewed dry run before any job deletes files. It is a single PowerShell file that runs without installation.
+
+## Features
+
+| Capability | Description |
+| --- | --- |
+| **Complete job editor** | Copy mode, comparison, NTFS permissions, threads, filters, logging, retries and throttling on one screen, with the Robocopy switch shown for each option. |
+| **Live validation** | Detects conflicting or risky settings as you work, offers one-click fixes, and displays the exact `robocopy` command. |
+| **Dry runs** | Simulate any job to see every file it would copy or delete before anything changes. |
+| **Protected deletes** | Mirror and Move jobs always show the delete list and require typed confirmation before they run. |
+| **Concurrent jobs** | Run several jobs at once with pause, resume, stop and live progress. |
+| **Scheduling and alerts** | Schedule jobs with Windows Task Scheduler and send email notifications through your SMTP server. |
+| **Network credentials** | Save accounts for `\\server\share` paths; passwords are encrypted by Windows (DPAPI). |
+| **Run history** | Every run is recorded with its result, file counts and a plain-language explanation of the exit code. |
+| **Portable jobs** | Export jobs and import them on another computer. |
+
+<table>
+<tr>
+<td width="50%"><img src="screenshots/mirror-review.png" alt="Review window shown before a Mirror job deletes files"></td>
+<td width="50%"><img src="screenshots/progress.png" alt="Live progress window for a running job"></td>
+</tr>
+<tr>
+<td align="center"><sub>Delete review before a Mirror or Move job runs</sub></td>
+<td align="center"><sub>Live progress and Robocopy output</sub></td>
+</tr>
+</table>
+
+## Getting started
+
+1. Download [`RoboCopyStudioPro.ps1`](RoboCopyStudioPro.ps1) and save it to its own folder, for example `C:\Tools\RoboCopyStudioPro`.
+2. If Windows reports that the script is not digitally signed, right-click it, choose **Properties**, select **Unblock**, and click **OK**.
+3. Right-click `RoboCopyStudioPro.ps1` and choose **Run with PowerShell**.
+4. Click **New job**, select a source and destination, click **Simulate** to preview the result, then click **Save and run**.
+
+The application stores its jobs, settings and history in a `RoboCopyStudioPro-Data` folder created beside the script on first run. Nothing is installed and the registry is not modified.
+
+## Requirements
+
+| Component | Requirement |
+| --- | --- |
+| Operating system | Windows 10, Windows 11, or Windows Server 2016 and later |
+| PowerShell | Windows PowerShell 5.1 (included with Windows) or PowerShell 7 |
+| Robocopy | Included with Windows |
+| Permissions | Standard user; administrator only for scheduled jobs and open-file (VSS) copies |
+
+## Documentation
+
+The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)** covers installation, a step-by-step first job, every screen and setting, scheduling, email alerts, and troubleshooting.
+
+## Versioning
+
+The current release is **1.2.1** (December 7, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+
+To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
+
+## Important
+
+Robocopy does not keep backups and cannot undo deletions. Always simulate a job first, maintain verified backups, and test Mirror and Move jobs on non-production data before using them in production.
