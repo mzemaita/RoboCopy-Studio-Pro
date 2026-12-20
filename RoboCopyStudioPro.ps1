@@ -53,8 +53,8 @@ if (-not $LibraryOnly -and $RunJob -le 0) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.2.1'
-$script:AppReleaseDate = '2026-12-07'
+$script:AppVersion     = '1.3.1'
+$script:AppReleaseDate = '2026-12-19'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
 
@@ -157,8 +157,30 @@ function Unprotect-RcsSecret([string]$Enc) {
     try {
         return [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($data, $null, $scope))
     } catch {
-        throw "A saved password can't be decrypted by $([Environment]::UserDomainName)\$([Environment]::UserName). Re-enter it while signed in as the account that runs this job, or set Settings > Secrets to 'any account on this computer'."
+        throw "A saved password can't be read by $([Environment]::UserDomainName)\$([Environment]::UserName). It was saved for one Windows account only. Open the job as the account that saved it and use the advisor's 'Let scheduled runs read them' fix, or in Settings > General set 'Saved passwords can be read by' to 'Any account on this computer' and re-enter it."
     }
+}
+
+# Re-protect a secret so any account on this computer (Local System, a service account) can read it.
+# Only works for the account that saved it; returns the input unchanged if it's already machine-wide.
+function ConvertTo-RcsMachineSecret([string]$Enc) {
+    if ([string]::IsNullOrEmpty($Enc) -or -not $Enc.StartsWith('U:')) { return $Enc }
+    $data = [Convert]::FromBase64String($Enc.Substring(2))
+    $plain = [Security.Cryptography.ProtectedData]::Unprotect($data, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $bytes = [Security.Cryptography.ProtectedData]::Protect($plain, $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    [Array]::Clear($plain, 0, $plain.Length)
+    return 'M:' + [Convert]::ToBase64String($bytes)
+}
+# True when scheduled runs use an account other than the one running this app.
+function Test-RcsTaskRunsAsOtherAccount {
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    if (-not $acct -or $acct -eq 'SYSTEM') { return $true }
+    $me = "$([Environment]::UserDomainName)\$([Environment]::UserName)"
+    $short = ($acct -split '\\')[-1]
+    if ($acct -ieq $me) { return $false }
+    if ($acct -notmatch '\\' -and $short -ieq [Environment]::UserName) { return $false }
+    if ($acct -match '^\.\\' -and $short -ieq [Environment]::UserName) { return $false }
+    return $true
 }
 
 # ---- settings ----
@@ -574,12 +596,28 @@ function Get-RcsIssues($Job) {
     if ($Job.Mode -eq 'All') { [void]$I.Add((New-RcsIssue 'Info' 'Everything is recopied' 'Unchanged files are copied again, so every run takes as long as the first.')) }
     if ($Job.Verify -and $Job.Mode -eq 'Move') { [void]$I.Add((New-RcsIssue 'Info' 'Move: only existence and size are checked' 'The source file is gone after a move, so checksums can''t be compared.')) }
     elseif ($Job.Verify) { [void]$I.Add((New-RcsIssue 'Info' 'Checksums add time' 'Each copied file is read again on both sides.')) }
-    if ($Job.ScheduleType -ne 'Manual' -and ([string]$script:Settings.TaskAccount -in @('', 'SYSTEM'))) {
+    if ($Job.ScheduleType -ne 'Manual' -and (Test-RcsTaskRunsAsOtherAccount)) {
         $credNames = @($Job.SourceCred, $Job.DestCred) | Where-Object { $_ }
         $userScoped = @($script:Settings.Credentials | Where-Object { $credNames -contains $_.Name -and ([string]$_.PasswordEnc).StartsWith('U:') })
         $smtp = $null; if ($Job.EmailEnabled) { $smtp = Get-RcsSmtpServer $Job.EmailServer }
-        if ($userScoped.Count -or ($smtp -and ([string]$smtp.PasswordEnc).StartsWith('U:'))) {
-            [void]$I.Add((New-RcsIssue 'Warning' 'Scheduled run can''t read your saved passwords' 'Schedules run as Local System, but saved passwords are readable only by your account. In Settings choose "Any account on this computer" and re-enter them, or run schedules as your account.'))
+        $smtpUser = [bool]($smtp -and ([string]$smtp.PasswordEnc).StartsWith('U:'))
+        if ($userScoped.Count -or $smtpUser) {
+            $who = $(if ([string]$script:Settings.TaskAccount -in @('', 'SYSTEM')) { 'Local System' } else { [string]$script:Settings.TaskAccount })
+            $names = @($userScoped | ForEach-Object { $_.Name }); if ($smtpUser) { $names += "email server $($smtp.Name)" }
+            [void]$I.Add((New-RcsIssue 'Warning' 'Scheduled run can''t read your saved passwords' "Schedules run as $who, but $($names -join ', ') can only be read by your account, so the scheduled run would fail. The fix re-saves them so any account on this computer can read them." 'Let scheduled runs read them' {
+                param($j)
+                $script:Settings.SecretScope = 'LocalMachine'
+                $cn = @($j.SourceCred, $j.DestCred) | Where-Object { $_ }
+                foreach ($c in @($script:Settings.Credentials)) { if ($cn -contains $c.Name) { $c.PasswordEnc = ConvertTo-RcsMachineSecret ([string]$c.PasswordEnc) } }
+                if ($j.EmailEnabled) { $m = Get-RcsSmtpServer $j.EmailServer; if ($m) { $m.PasswordEnc = ConvertTo-RcsMachineSecret ([string]$m.PasswordEnc) } }
+                Save-RcsSettings
+            }))
+        }
+        if ([string]$script:Settings.TaskAccount -in @('', 'SYSTEM')) {
+            $bare = @()
+            if ($src -match '^\\\\' -and -not $Job.SourceCred) { $bare += 'source' }
+            if ($dst -match '^\\\\' -and -not $Job.DestCred) { $bare += 'destination' }
+            if ($bare.Count) { [void]$I.Add((New-RcsIssue 'Info' 'Shares are reached as this computer' "Scheduled runs use Local System, which connects to the $($bare -join ' and ') share as the computer account (DOMAIN\$env:COMPUTERNAME`$). Give that account access on the share, pick a saved credential, or run schedules as a service account (Settings > Scheduled runs).")) }
         }
     }
     return $I.ToArray()   # callers wrap in @(); returning the array (not ,$I) keeps .Count / indexing correct
@@ -617,7 +655,7 @@ function Get-RcsExitInfo([int]$Code) {
 #endregion
 
 #region ===== Native helpers (WNet connections, suspend/resume) =====
-if (-not ('RcsNative' -as [type]) -or -not ([type]'RcsNative').GetMethod('Release')) {
+if (-not ('RcsNative' -as [type]) -or -not ([type]'RcsNative').GetMethod('WriteBytes')) {
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -633,6 +671,12 @@ public static class RcsNative {
     public static extern int WNetCancelConnection2(string name, int flags, bool force);
     [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr processHandle);
     [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr processHandle);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS counters);
+    // Bytes a process has written so far (all files, including ones still being copied); -1 if unavailable.
+    public static long WriteBytes(IntPtr process) { IO_COUNTERS c; return GetProcessIoCounters(process, out c) ? (long)c.WriteBytes : -1; }
     // Process-wide reference counts so one run never disconnects a share another run (or the user) is using.
     private static readonly System.Collections.Generic.Dictionary<string,int> refs = new System.Collections.Generic.Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
     public static int Connect(string remote, string user, string password) {
@@ -737,6 +781,9 @@ function New-RcsRun($Job, [bool]$Simulate) {
     $run.Result = ''; $run.Meaning = ''; $run.MailStatus = 'Not sent'; $run.VerifyText = ''
     $run.Done = $false
     $run.Error = ''
+    # Size estimate (a /L dry run before the copy) and live transfer rate
+    $run.TotalFiles = -1; $run.TotalBytes = [long]-1; $run.SkipEstimate = $false; $run.EstimateProcess = $null
+    $run.CopyStarted = $null; $run.LiveBytes = [long]0; $run.Rate = [double]0; $run.IoBase = $null; $run.Samples = New-Object System.Collections.ArrayList
     $run.RunBy = "$([Environment]::UserDomainName)\$([Environment]::UserName)"
     return $run
 }
@@ -849,6 +896,96 @@ function Invoke-RcsHookScript([string]$Path, $Run, $Job, [string]$Stage) {
 #endregion
 
 #region ===== The run itself =====
+# Counts what a job will copy by running robocopy /L with the same switches (no logging, no file list).
+# Sets $Run.TotalFiles / $Run.TotalBytes; leaves them at -1 if skipped, stopped or unreadable.
+function Invoke-RcsEstimate($Run, $Cmd) {
+    $Run.State = 'Estimating'; $Run.StateText = 'Counting what needs to be copied'
+    $args2 = New-Object System.Collections.ArrayList
+    foreach ($x in $Cmd.Args) { if ($x -notmatch '^/(UNILOG\+?:.*|LOG\+?:.*|TEE|V|R:\d+|W:\d+|NFL|NDL|NJH|NJS|FP|NP)$') { [void]$args2.Add($x) } }
+    foreach ($x in '/L', '/NFL', '/NDL', '/NJH', '/NP', '/R:0', '/W:0') { [void]$args2.Add($x) }
+    $estCmd = [pscustomobject]@{ Source = $Cmd.Source; Destination = $Cmd.Destination; Args = [string[]]$args2.ToArray() }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-RcsCapabilities).Path
+    $psi.Arguments = Get-RcsCommandLine $estCmd
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+    $t0 = Get-Date
+    Write-RcsRunLine $Run 'Counting what needs to be copied (a dry run with the same settings; nothing is changed)...'
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $Run.EstimateProcess = $p
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+        while (-not $p.WaitForExit(250)) {
+            if ($Run.StopRequested -or $Run.SkipEstimate) { try { $p.Kill() } catch {}; break }
+        }
+        $p.WaitForExit()
+        $out = $outTask.Result
+        $Run.EstimateProcess = $null
+        if ($Run.StopRequested) { throw 'STOPPED' }
+        if ($Run.SkipEstimate) { Write-RcsRunLine $Run 'Estimate skipped.'; return }
+        $files = $null; $bytes = $null
+        foreach ($l in ($out -split "`r?`n")) {
+            if ($l -match '^\s*Files\s*:\s*(\d+)\s+(\d+)\s+(\d+)') { $files = [long]$Matches[2] }
+            if ($l -match '^\s*Bytes\s*:\s*(\d+)\s+(\d+)\s+(\d+)') { $bytes = [long]$Matches[2] }
+        }
+        if ($null -ne $files -and $null -ne $bytes) {
+            $Run.TotalFiles = $files; $Run.TotalBytes = $bytes
+            Write-RcsRunLine $Run ("To copy: {0:N0} files, {1} (counted in {2})." -f $files, (Format-RcsBytes $bytes), (Format-RcsDuration ((Get-Date) - $t0)))
+        } else {
+            Write-RcsRunLine $Run 'Could not read the estimate; progress will show activity only.'
+        }
+    } catch {
+        if ($_.Exception.Message -eq 'STOPPED') { throw }
+        Write-RcsRunLine $Run "Estimate unavailable: $($_.Exception.Message)"
+    } finally { $Run.EstimateProcess = $null }
+}
+
+# Samples how many bytes robocopy has really written (including files still in progress) and keeps a 10-second
+# rolling rate. Called from the UI timer; cheap. Falls back to finished-file bytes when counters aren't available
+# (for example server-side copies between folders on the same file server).
+function Update-RcsRunRate($Run) {
+    if ($Run.State -ne 'Running' -or -not $Run.Process) { if ($Run.State -eq 'Paused') { $Run.Rate = 0 }; return }
+    $now = [DateTime]::UtcNow
+    $last = $null; if ($Run.Samples.Count) { $last = $Run.Samples[$Run.Samples.Count - 1] }
+    if ($last -and ($now - $last.T).TotalMilliseconds -lt 900) { return }
+    $wb = -1
+    try { $wb = [RcsNative]::WriteBytes($Run.Process.Handle) } catch {}
+    $done = [long]$Run.Bytes
+    if ($wb -ge 0) {
+        if ($null -eq $Run.IoBase) { $Run.IoBase = $wb }
+        $live = [Math]::Max($done, [long]($wb - $Run.IoBase))
+    } else { $live = $done }
+    if ([long]$Run.TotalBytes -gt 0) { $live = [Math]::Min($live, [long]$Run.TotalBytes) }
+    $Run.LiveBytes = [Math]::Max([long]$Run.LiveBytes, $live)
+    [void]$Run.Samples.Add([pscustomobject]@{ T = $now; B = [long]$Run.LiveBytes })
+    while ($Run.Samples.Count -gt 2 -and ($now - $Run.Samples[0].T).TotalSeconds -gt 10) { $Run.Samples.RemoveAt(0) }
+    $first = $Run.Samples[0]
+    $dt = ($now - $first.T).TotalSeconds
+    if ($dt -ge 1.5) { $Run.Rate = [double]([long]$Run.LiveBytes - $first.B) / $dt }
+}
+
+# Percent done (0-100) from the estimate, or -1 when there is no estimate.
+function Get-RcsRunPercent($Run) {
+    if ($Run.Done) { return 100 }
+    $tb = [long]$Run.TotalBytes; $tf = [long]$Run.TotalFiles
+    $b = [Math]::Max([long]$Run.LiveBytes, [long]$Run.Bytes)
+    if ($tb -gt 0) { return [Math]::Min(99.5, 100.0 * $b / $tb) }
+    if ($tf -gt 0) { return [Math]::Min(99.5, 100.0 * [long]$Run.Copied / $tf) }
+    if ($tf -eq 0 -and $tb -eq 0) { return 99.5 }   # estimate says nothing to copy
+    return -1
+}
+
+# Seconds left, or -1 when unknown.
+function Get-RcsRunSecondsLeft($Run) {
+    $tb = [long]$Run.TotalBytes
+    if ($tb -le 0 -or $Run.Done -or -not $Run.CopyStarted) { return -1 }
+    $b = [Math]::Max([long]$Run.LiveBytes, [long]$Run.Bytes)
+    $rate = [double]$Run.Rate
+    $el = ((Get-Date) - $Run.CopyStarted).TotalSeconds
+    if ($rate -le 0 -and $el -gt 3 -and $b -gt 0) { $rate = $b / $el }
+    if ($rate -le 0) { return -1 }
+    return [Math]::Max(0, ($tb - $b) / $rate)
+}
+
 function Invoke-RcsRunCore($Run, $Job) {
     $slotHandles = @(); $destMutex = $null; $exMutex = $null; $connected = @(); $shadow = $null; $sem = $null
     try {
@@ -912,6 +1049,12 @@ function Invoke-RcsRunCore($Run, $Job) {
         $Run.CommandLine = "robocopy $argLine"
         Write-RcsRunLine $Run $Run.CommandLine
 
+        # 7a. estimate: a dry run with the same settings counts exactly what will be copied, so progress can show
+        #     a percentage and time left. Skipped for simulations, real-time jobs and unattended (scheduled) runs.
+        if (-not $Run.Simulate -and -not $Job.Monitor -and -not $Run.NoQueue -and -not $Run.SkipEstimate -and [long]$Run.TotalBytes -lt 0) {
+            Invoke-RcsEstimate $Run $cmd
+        }
+
         # 7. launch
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = (Get-RcsCapabilities).Path
@@ -927,6 +1070,7 @@ function Invoke-RcsRunCore($Run, $Job) {
         if ($Run.StopRequested) { throw 'STOPPED' }
         $proc = [System.Diagnostics.Process]::Start($psi)
         $Run.Process = $proc
+        $Run.CopyStarted = Get-Date
         $Run.State = 'Running'; $Run.StateText = 'Running'
         $errTask = $proc.StandardError.ReadToEndAsync()
         $srcRoot = $cmd.Source; $dstRoot = $cmd.Destination
@@ -1089,8 +1233,10 @@ function Resume-RcsRun($Run) {
 
 #region ===== Background runner (UI) =====
 # Each run gets its own runspace that dot-sources this script in library mode, so the UI never blocks.
-function Start-RcsBackgroundRun($Job, [bool]$Simulate) {
+function Start-RcsBackgroundRun($Job, [bool]$Simulate, $KnownTotals = $null) {
     $run = New-RcsRun $Job $Simulate
+    # Totals already counted (the review dry run before a Mirror or Move): no need to count again.
+    if ($KnownTotals) { $run.TotalFiles = [long]$KnownTotals.Files; $run.TotalBytes = [long]$KnownTotals.Bytes }
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     try { $iss.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch {}
     $rs = [runspacefactory]::CreateRunspace($iss)
@@ -2630,6 +2776,7 @@ $script:RcsProgressXaml = @'
   <DockPanel Margin="16">
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button x:Name="BtnSkipEst" Content="Skip counting" Margin="0,0,6,0" Visibility="Collapsed" ToolTip="Start copying now without a total; progress then shows activity instead of a percentage"/>
         <Button x:Name="BtnOpenLog" Content="Open log" Margin="0,0,6,0"/>
         <Button x:Name="BtnPause" Content="Pause" Margin="0,0,6,0"/>
         <Button x:Name="BtnStop" Style="{StaticResource Danger}" Content="Stop"/>
@@ -2644,17 +2791,21 @@ $script:RcsProgressXaml = @'
     </DockPanel>
     <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,12">
       <StackPanel>
-        <ProgressBar x:Name="Bar" IsIndeterminate="True" Height="8"/>
-        <UniformGrid Columns="7" Margin="0,12,0,0">
+        <DockPanel>
+          <TextBlock x:Name="TxtPct" DockPanel.Dock="Right" FontSize="13" FontWeight="SemiBold" Margin="10,0,0,0" VerticalAlignment="Center" MinWidth="42" TextAlignment="Right"/>
+          <ProgressBar x:Name="Bar" IsIndeterminate="True" Height="8" Maximum="100" VerticalAlignment="Center"/>
+        </DockPanel>
+        <UniformGrid Columns="8" Margin="0,12,0,0">
           <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Elapsed"/><TextBlock x:Name="TxtElapsed" FontSize="18" FontWeight="Bold"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Average speed"/><TextBlock x:Name="TxtSpeed" FontSize="18" FontWeight="Bold"/></StackPanel>
+          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Time left"/><TextBlock x:Name="TxtLeft" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/></StackPanel>
+          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}" TextTrimming="CharacterEllipsis"/></StackPanel>
+          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold" TextTrimming="CharacterEllipsis"/></StackPanel>
+          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Speed"/><TextBlock x:Name="TxtSpeed" FontSize="18" FontWeight="Bold" ToolTip="Current speed over the last 10 seconds, measured from what Robocopy is writing (including files still in progress)"/></StackPanel>
           <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Extras"/><TextBlock x:Name="TxtExtras" FontSize="18" FontWeight="Bold"/></StackPanel>
           <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Retries"/><TextBlock x:Name="TxtRetries" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource WarnBrush}"/></StackPanel>
           <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Failed"/><TextBlock x:Name="TxtFailed" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource DangerBrush}"/></StackPanel>
         </UniformGrid>
-        <TextBlock x:Name="TxtNote" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap" Text="Robocopy doesn't report a total up front, so progress shows activity rather than a percentage. Speed is an average from files finished so far."/>
+        <TextBlock x:Name="TxtNote" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap" Text=""/>
       </StackPanel>
     </Border>
     <Border Background="{DynamicResource ConsoleBrush}" CornerRadius="10">
@@ -3484,7 +3635,16 @@ function Get-RcsRowState($Job) {
         switch ($run.State) {
             'Queued'   { $st.Text = $run.StateText; $st.Brush = 'AccentBrush' }
             'Starting' { $st.Text = 'Starting'; $st.Brush = 'AccentBrush'; $st.Busy = $true }
-            'Running'  { $st.Text = $(if ($run.Simulate) { 'Simulating' } else { 'Running' }) + " · $($run.Copied) files"; $st.Brush = 'AccentBrush'; $st.Busy = $true }
+            'Estimating' { $st.Text = 'Counting files'; $st.Brush = 'AccentBrush'; $st.Busy = $true }
+            'Running'  {
+                $pct = Get-RcsRunPercent $run
+                if ($pct -ge 0 -and -not $run.Simulate) {
+                    $left = Get-RcsRunSecondsLeft $run
+                    $st.Text = ('{0:0}%' -f [Math]::Floor($pct)) + $(if ($left -ge 0) { ' · ' + (Format-RcsDuration ([TimeSpan]::FromSeconds([Math]::Ceiling($left)))) + ' left' } else { '' })
+                    $st.Value = $pct
+                } else { $st.Text = $(if ($run.Simulate) { 'Simulating' } else { 'Running' }) + " · $($run.Copied) files"; $st.Busy = $true }
+                $st.Brush = 'AccentBrush'
+            }
             'Paused'   { $st.Text = "Paused · $($run.Copied) files"; $st.Brush = 'WarnBrush' }
             default    { $st.Text = $run.StateText; $st.Brush = 'AccentBrush'; $st.Busy = $true }
         }
@@ -3784,6 +3944,7 @@ function Show-RcsProgress($Run) {
         if ($r.Paused) { [void](Resume-RcsRun $r) } else { [void](Suspend-RcsRun $r) }
     })
     $w.FindName('BtnOpenLog').Add_Click({ $r = ([System.Windows.Window]::GetWindow($this)).Tag; Open-RcsLog $r.LogPath })
+    $w.FindName('BtnSkipEst').Add_Click({ $r = ([System.Windows.Window]::GetWindow($this)).Tag; $r.SkipEstimate = $true; $this.IsEnabled = $false })
     $w.Add_Closed({ $r = $this.Tag; $script:ProgressWindows.Remove($r.RunId) })
     $script:ProgressWindows[$Run.RunId] = $w
     Update-RcsProgressWindow $w
@@ -3795,7 +3956,7 @@ function Update-RcsProgressWindow($W) {
     $lines = $W.Resources['RcsLines']
     $state = $r.State
     $label = switch ($state) {
-        'Queued' { $r.StateText } 'Starting' { 'Starting' } 'Running' { $(if ($r.Simulate) { 'Simulating' } else { 'Running' }) } 'Paused' { 'Paused' }
+        'Queued' { $r.StateText } 'Starting' { 'Starting' } 'Estimating' { 'Counting files' } 'Running' { $(if ($r.Simulate) { 'Simulating' } else { 'Running' }) } 'Paused' { 'Paused' }
         'Completed' { $(if ($r.Simulate) { 'Simulation finished' } else { $r.Result }) } 'Failed' { 'Failed' } 'Cancelled' { 'Stopped' } default { $state }
     }
     if ($r.StopRequested -and -not $r.Done) { $label = 'Stopping' }
@@ -3806,14 +3967,39 @@ function Update-RcsProgressWindow($W) {
     $el = [TimeSpan]::Zero
     if ($r.Started) { $end = $r.Ended; if (-not $end) { $end = Get-Date }; $el = $end - $r.Started }
     $W.FindName('TxtElapsed').Text = Format-RcsDuration $el
-    $W.FindName('TxtCopied').Text = '{0:N0}' -f $r.Copied
-    $W.FindName('TxtBytes').Text = Format-RcsBytes $r.Bytes
-    $W.FindName('TxtSpeed').Text = $(if ($el.TotalSeconds -gt 2 -and $r.Bytes -gt 0) { (Format-RcsBytes ($r.Bytes / $el.TotalSeconds)) + '/s' } else { '—' })
+    $tf = [long]$r.TotalFiles; $tb = [long]$r.TotalBytes
+    $shownBytes = $(if ($r.Done) { [long]$r.Bytes } else { [Math]::Max([long]$r.LiveBytes, [long]$r.Bytes) })
+    $W.FindName('TxtCopied').Text = $(if ($tf -ge 0 -and -not $r.Done) { '{0:N0} of {1:N0}' -f $r.Copied, $tf } else { '{0:N0}' -f $r.Copied })
+    $W.FindName('TxtBytes').Text = $(if ($tb -ge 0 -and -not $r.Done) { (Format-RcsBytes $shownBytes) + ' of ' + (Format-RcsBytes $tb) } else { Format-RcsBytes $shownBytes })
+    $copyEl = $(if ($r.CopyStarted) { $end = $r.Ended; if (-not $end) { $end = Get-Date }; ($end - $r.CopyStarted).TotalSeconds } else { 0 })
+    $avg = $(if ($copyEl -gt 2 -and $shownBytes -gt 0) { $shownBytes / $copyEl } else { 0 })
+    $W.FindName('TxtSpeed').Text = $(if ($r.Done) { $(if ($avg -gt 0) { (Format-RcsBytes $avg) + '/s avg' } else { '—' }) }
+        elseif ($state -eq 'Paused') { 'Paused' }
+        elseif ([double]$r.Rate -gt 0) { (Format-RcsBytes ([double]$r.Rate)) + '/s' }
+        elseif ($avg -gt 0) { (Format-RcsBytes $avg) + '/s' } else { '—' })
+    $left = Get-RcsRunSecondsLeft $r
+    $W.FindName('TxtLeft').Text = $(if ($r.Done) { 'Done' } elseif ($state -eq 'Estimating') { 'Counting…' } elseif ($state -eq 'Paused') { 'Paused' }
+        elseif ($left -ge 0) { Format-RcsDuration ([TimeSpan]::FromSeconds([Math]::Ceiling($left))) } else { '—' })
+    $skip = $W.FindName('BtnSkipEst')
+    $skip.Visibility = $(if ($state -eq 'Estimating' -and -not $r.Done) { 'Visible' } else { 'Collapsed' })
     $W.FindName('TxtExtras').Text = '{0:N0}' -f $r.Extras
     $W.FindName('TxtRetries').Text = '{0:N0}' -f $r.Retries
     $W.FindName('TxtFailed').Text = '{0:N0}' -f $r.Failed
-    $bar = $W.FindName('Bar')
-    if ($r.Finalized -or $r.Done) { $bar.IsIndeterminate = $false; $bar.Value = 100 } else { $bar.IsIndeterminate = ($state -ne 'Paused' -and $state -ne 'Queued') }
+    $bar = $W.FindName('Bar'); $pctText = $W.FindName('TxtPct')
+    $pct = Get-RcsRunPercent $r
+    if ($r.Finalized -or $r.Done) { $bar.IsIndeterminate = $false; $bar.Value = 100; $pctText.Text = '' }
+    elseif ($pct -ge 0 -and $state -in @('Running','Paused')) { $bar.IsIndeterminate = $false; $bar.Value = $pct; $pctText.Text = ('{0:0}%' -f [Math]::Floor($pct)) }
+    else { $bar.IsIndeterminate = ($state -ne 'Paused' -and $state -ne 'Queued'); $pctText.Text = '' }
+    if (-not $r.Done) {
+        $W.FindName('TxtNote').Text = $(switch ($state) {
+            'Estimating' { 'Counting what needs to be copied with a quick dry run (same settings, nothing is changed), so progress can show a percentage and time left. Click Skip counting to start straight away.' }
+            { $_ -in 'Running','Paused' } {
+                if ($tb -ge 0) { "Total from a dry run before the copy started. Speed and time left are measured from what Robocopy is writing right now, including large files still in progress." + $(if ($avg -gt 0) { " Average so far: $(Format-RcsBytes $avg)/s." } else { '' }) }
+                elseif ($r.Simulate) { 'Simulation: listing what would be copied and deleted. Nothing is changed.' }
+                else { "No total for this run (counting was skipped or isn't used for this job), so progress shows activity. Speed is measured from what Robocopy is writing right now." }
+            }
+            default { '' } })
+    }
     $W.FindName('BtnPause').Content = $(if ($r.Paused) { 'Resume' } else { 'Pause' })
     $W.FindName('BtnPause').IsEnabled = (-not $r.Done -and $state -in @('Running','Paused'))
     $W.FindName('BtnStop').IsEnabled = (-not $r.Done)
@@ -3901,6 +4087,7 @@ function Invoke-RcsTick {
     foreach ($jobId in @($script:Runs.Keys)) {
         $run = $script:Runs[$jobId]
         if ($run.Finalized) { continue }
+        try { Update-RcsRunRate $run } catch {}
         Add-RcsRunLinesToUi $run
         $w = $script:ProgressWindows[$run.RunId]
         if ($w) { Update-RcsProgressWindow $w }
@@ -3927,7 +4114,9 @@ function Invoke-RcsTick {
                 if (-not $same) { Show-RcsMessage 'The job changed while the dry run was running, so the review is out of date. Start it again.' | Out-Null }
                 elseif (Show-RcsReview $run $job) {
                     if ($w) { $w.Close() }
-                    $real = Start-RcsBackgroundRun $job $false
+                    $ff = $run['FooterFiles']; $fb = $run['FooterBytes']
+                    $known = $(if ($ff -and $fb) { @{ Files = [long]$ff.Copied; Bytes = [long]$fb.Copied } } else { $null })
+                    $real = Start-RcsBackgroundRun $job $false $known
                     $script:Runs[[int]$job.Id] = $real
                     Show-RcsProgress $real
                 }
