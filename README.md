@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.3.1-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.3.2-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -43,7 +43,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 </tr>
 <tr>
 <td align="center"><sub>Delete review before a Mirror or Move job runs</sub></td>
-<td align="center"><sub>Live progress and Robocopy output</sub></td>
+<td align="center"><sub>Live progress with percentage, speed and time left</sub></td>
 </tr>
 </table>
 
@@ -67,11 +67,11 @@ The application stores its jobs, settings and history in a `RoboCopyStudioPro-Da
 
 ## Documentation
 
-The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)** covers installation, a step-by-step first job, every screen and setting, scheduling, email alerts, and troubleshooting. It was written for version 1.2.1; later versions add the progress total, speed and time left, and the scheduling fixes listed in the release notes.
+The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)** covers installation, a step-by-step first job, every screen and setting, scheduling, email alerts, and troubleshooting.
 
 ## Versioning
 
-The current release is **1.3.1** (December 19, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.3.2** (December 19, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
 To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 

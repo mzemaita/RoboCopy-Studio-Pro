@@ -53,7 +53,7 @@ if (-not $LibraryOnly -and $RunJob -le 0) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.3.1'
+$script:AppVersion     = '1.3.2'
 $script:AppReleaseDate = '2026-12-19'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
@@ -783,7 +783,7 @@ function New-RcsRun($Job, [bool]$Simulate) {
     $run.Error = ''
     # Size estimate (a /L dry run before the copy) and live transfer rate
     $run.TotalFiles = -1; $run.TotalBytes = [long]-1; $run.SkipEstimate = $false; $run.EstimateProcess = $null
-    $run.CopyStarted = $null; $run.LiveBytes = [long]0; $run.Rate = [double]0; $run.IoBase = $null; $run.Samples = New-Object System.Collections.ArrayList
+    $run.CopyStarted = $null; $run.LiveBytes = [long]0; $run.Rate = [double]0; $run.LastPct = [double]-1; $run.IoBase = $null; $run.Samples = New-Object System.Collections.ArrayList
     $run.RunBy = "$([Environment]::UserDomainName)\$([Environment]::UserName)"
     return $run
 }
@@ -2795,16 +2795,17 @@ $script:RcsProgressXaml = @'
           <TextBlock x:Name="TxtPct" DockPanel.Dock="Right" FontSize="13" FontWeight="SemiBold" Margin="10,0,0,0" VerticalAlignment="Center" MinWidth="42" TextAlignment="Right"/>
           <ProgressBar x:Name="Bar" IsIndeterminate="True" Height="8" Maximum="100" VerticalAlignment="Center"/>
         </DockPanel>
-        <UniformGrid Columns="8" Margin="0,12,0,0">
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Elapsed"/><TextBlock x:Name="TxtElapsed" FontSize="18" FontWeight="Bold"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Time left"/><TextBlock x:Name="TxtLeft" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}" TextTrimming="CharacterEllipsis"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold" TextTrimming="CharacterEllipsis"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Speed"/><TextBlock x:Name="TxtSpeed" FontSize="18" FontWeight="Bold" ToolTip="Current speed over the last 10 seconds, measured from what Robocopy is writing (including files still in progress)"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Extras"/><TextBlock x:Name="TxtExtras" FontSize="18" FontWeight="Bold"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Retries"/><TextBlock x:Name="TxtRetries" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource WarnBrush}"/></StackPanel>
-          <StackPanel><TextBlock Style="{StaticResource Muted}" Text="Failed"/><TextBlock x:Name="TxtFailed" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource DangerBrush}"/></StackPanel>
-        </UniformGrid>
+        <Grid Margin="0,12,0,0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="1.5*"/><ColumnDefinition Width="2.2*"/><ColumnDefinition Width="1.3*"/><ColumnDefinition Width="0.7*"/><ColumnDefinition Width="0.7*"/><ColumnDefinition Width="0.7*"/></Grid.ColumnDefinitions>
+          <StackPanel Grid.Column="0" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Elapsed"/><TextBlock x:Name="TxtElapsed" FontSize="18" FontWeight="Bold"/></StackPanel>
+          <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Time left"/><TextBlock x:Name="TxtLeft" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/></StackPanel>
+          <StackPanel Grid.Column="2" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
+          <StackPanel Grid.Column="3" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
+          <StackPanel Grid.Column="4" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Speed"/><TextBlock x:Name="TxtSpeed" FontSize="18" FontWeight="Bold" ToolTip="Current speed over the last 10 seconds, measured from what Robocopy is writing (including files still in progress)"/></StackPanel>
+          <StackPanel Grid.Column="5" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Extras"/><TextBlock x:Name="TxtExtras" FontSize="18" FontWeight="Bold"/></StackPanel>
+          <StackPanel Grid.Column="6" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Retries"/><TextBlock x:Name="TxtRetries" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource WarnBrush}"/></StackPanel>
+          <StackPanel Grid.Column="7" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Failed"/><TextBlock x:Name="TxtFailed" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource DangerBrush}"/></StackPanel>
+        </Grid>
         <TextBlock x:Name="TxtNote" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap" Text=""/>
       </StackPanel>
     </Border>
@@ -3987,8 +3988,13 @@ function Update-RcsProgressWindow($W) {
     $W.FindName('TxtFailed').Text = '{0:N0}' -f $r.Failed
     $bar = $W.FindName('Bar'); $pctText = $W.FindName('TxtPct')
     $pct = Get-RcsRunPercent $r
-    if ($r.Finalized -or $r.Done) { $bar.IsIndeterminate = $false; $bar.Value = 100; $pctText.Text = '' }
-    elseif ($pct -ge 0 -and $state -in @('Running','Paused')) { $bar.IsIndeterminate = $false; $bar.Value = $pct; $pctText.Text = ('{0:0}%' -f [Math]::Floor($pct)) }
+    if ($r.Finalized -or $r.Done) {
+        $bar.IsIndeterminate = $false
+        if ($state -eq 'Completed') { $bar.Value = 100; $pctText.Text = '100%' }
+        elseif ($r.LastPct -ge 0) { $bar.Value = $r.LastPct; $pctText.Text = ('{0:0}%' -f [Math]::Floor($r.LastPct)) }   # stopped or failed: show how far it got
+        else { $bar.Value = 0; $pctText.Text = '' }
+    }
+    elseif ($pct -ge 0 -and $state -in @('Running','Paused')) { $bar.IsIndeterminate = $false; $bar.Value = $pct; $pctText.Text = ('{0:0}%' -f [Math]::Floor($pct)); $r.LastPct = $pct }
     else { $bar.IsIndeterminate = ($state -ne 'Paused' -and $state -ne 'Queued'); $pctText.Text = '' }
     if (-not $r.Done) {
         $W.FindName('TxtNote').Text = $(switch ($state) {
