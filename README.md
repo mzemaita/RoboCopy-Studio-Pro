@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.4.3-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.4.4-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -49,6 +49,10 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 
 ## Getting started
 
+**Easiest: the portable exe.** Download `RoboCopyStudioPro.exe` from the [latest release](../../releases/latest), put it in its own folder, and double-click it. It asks for administrator rights when it opens (so schedules can always be saved; you can turn this off in Settings), and keeps its data in a `RoboCopyStudioPro-Data` folder beside it. The exe isn't code-signed yet, so Windows SmartScreen may show *Windows protected your PC*: click **More info**, then **Run anyway**.
+
+**Or run the script:**
+
 1. Download [`RoboCopyStudioPro.ps1`](RoboCopyStudioPro.ps1) and save it to its own folder, for example `C:\Tools\RoboCopyStudioPro`.
 2. If Windows reports that the script is not digitally signed, right-click it, choose **Properties**, select **Unblock**, and click **OK**.
 3. Right-click `RoboCopyStudioPro.ps1` and choose **Run with PowerShell**.
@@ -63,7 +67,7 @@ The application stores its jobs, settings and history in a `RoboCopyStudioPro-Da
 | Operating system | Windows 10, Windows 11, or Windows Server 2016 and later |
 | PowerShell | Windows PowerShell 5.1 (included with Windows) or PowerShell 7 |
 | Robocopy | Included with Windows |
-| Permissions | Standard user; administrator only for scheduled jobs and open-file (VSS) copies |
+| Permissions | Starts as administrator by default (Windows asks); standard user works except for some scheduled jobs and open-file (VSS) copies |
 
 ## Documentation
 
@@ -71,7 +75,7 @@ The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)
 
 ## Versioning
 
-The current release is **1.4.3** (December 24, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.4.4** (December 24, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
 To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 

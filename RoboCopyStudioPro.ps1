@@ -21,7 +21,8 @@
 param(
     [int]$RunJob = 0,
     [switch]$LibraryOnly,
-    [string]$DataDir = ''
+    [string]$DataDir = '',
+    [switch]$Elevated          # set on the relaunch that asked for administrator rights, so it never asks again
 )
 
 # Get rid of the console window at the very first moment, but only when this process owns it alone (double-click,
@@ -29,10 +30,24 @@ param(
 #  - Classic console: hide it.
 #  - Windows Terminal (default on Windows 11): it can't be hidden from inside, so relaunch with no window at all
 #    (conhost --headless) and exit; the Terminal window closes immediately.
-if (-not $LibraryOnly -and $RunJob -le 0) {
+# Compiling C# with Add-Type runs the compiler (1-3 s each, more where antivirus scans it). The portable exe
+# carries these helpers precompiled and writes them next to this script; the file name holds a hash of the C#
+# sources below, so a stale copy is never used. Without it (plain .ps1), they're compiled in memory as before.
+$script:RcsNativeHash = '9ec93d8a93e14ecb'
+function Import-RcsCompiledType([string]$TypeName, [string]$Source) {
+    if ($TypeName -as [type]) { return }
+    try {
+        $dll = Join-Path $PSScriptRoot ('RoboCopyStudioPro.Native-' + $script:RcsNativeHash + '.dll')
+        if ($PSScriptRoot -and (Test-Path -LiteralPath $dll)) { Add-Type -Path $dll -ErrorAction Stop }
+    } catch {}
+    if (-not ($TypeName -as [type])) { Add-Type -TypeDefinition $Source }
+}
+
+# Started from the portable exe there's no console at all, so this step is skipped.
+if (-not $LibraryOnly -and $RunJob -le 0 -and -not $env:RCS_LAUNCHER) {
     try {
         if (-not ('RcsEarlyConsole' -as [type])) {
-            Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class RcsEarlyConsole{[DllImport("kernel32.dll")]static extern IntPtr GetConsoleWindow();[DllImport("kernel32.dll")]static extern uint GetConsoleProcessList(uint[] l,uint c);[DllImport("user32.dll")]static extern bool ShowWindow(IntPtr h,int n);public static bool Owned(){uint[] l=new uint[8];return GetConsoleWindow()!=IntPtr.Zero && GetConsoleProcessList(l,8)==1;}public static void Hide(){ShowWindow(GetConsoleWindow(),0);}}'
+            Import-RcsCompiledType 'RcsEarlyConsole' 'using System;using System.Runtime.InteropServices;public static class RcsEarlyConsole{[DllImport("kernel32.dll")]static extern IntPtr GetConsoleWindow();[DllImport("kernel32.dll")]static extern uint GetConsoleProcessList(uint[] l,uint c);[DllImport("user32.dll")]static extern bool ShowWindow(IntPtr h,int n);public static bool Owned(){uint[] l=new uint[8];return GetConsoleWindow()!=IntPtr.Zero && GetConsoleProcessList(l,8)==1;}public static void Hide(){ShowWindow(GetConsoleWindow(),0);}}'
         }
         if ([RcsEarlyConsole]::Owned()) {
             $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
@@ -40,6 +55,7 @@ if (-not $LibraryOnly -and $RunJob -le 0) {
                 $self = (Get-Process -Id $PID).Path
                 $relaunch = '--headless "' + $self + '" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '"'
                 if ($DataDir) { $relaunch += ' -DataDir "' + $DataDir + '"' }
+                if ($Elevated) { $relaunch += ' -Elevated' }
                 $env:WT_SESSION = $null      # the child must not think it's in Windows Terminal (would relaunch forever)
                 Start-Process -FilePath $conhost -ArgumentList $relaunch
                 exit
@@ -53,7 +69,7 @@ if (-not $LibraryOnly -and $RunJob -le 0) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.4.3'
+$script:AppVersion     = '1.4.4'
 $script:AppReleaseDate = '2026-12-24'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
@@ -180,7 +196,9 @@ function Get-RcsNextAt([datetime]$At) {
 }
 # Start elevated? Ticked/unticked in Settings wins; until then, yes whenever a job has a schedule (saving one needs it).
 function Test-RcsWantAdmin {
-    if ($null -ne $script:Settings.StartAsAdmin -and [string]$script:Settings.StartAsAdmin -ne '') { return [bool]$script:Settings.StartAsAdmin }
+    if ($script:Settings.StartElevated -ne $false) { return $true }
+    # Automatic: only when a job has a schedule that runs as Local System or another account (your own schedules don't need it).
+    if (-not (Test-RcsTaskNeedsAdmin)) { return $false }
     try { return [bool](@(Import-RcsJobs | Where-Object { $_.ScheduleType -and $_.ScheduleType -ne 'Manual' }).Count) } catch { return $false }
 }
 function Get-RcsMyAccount { return "$([Environment]::UserDomainName)\$([Environment]::UserName)" }
@@ -225,7 +243,7 @@ function New-RcsDefaultSettings {
         TaskAccount          = 'SYSTEM'
         TaskOnlySignedIn     = $true     # for a user account: run only while it's signed in (no password stored)
         SameDestinationGuard = $true
-        StartAsAdmin         = $null     # $true / $false; not set = start as administrator when any job has a schedule
+        StartElevated        = $true     # ask to start as administrator on every launch (off: only when a schedule needs it)
         HistoryKeepDays      = 365
         AutoBackupDays       = 0
         BackupFolder         = (Join-Path $script:DataDir 'Backups')
@@ -702,7 +720,7 @@ function Get-RcsExitInfo([int]$Code) {
 
 #region ===== Native helpers (WNet connections, suspend/resume) =====
 if (-not ('RcsNative' -as [type]) -or -not ([type]'RcsNative').GetMethod('WriteBytes')) {
-Add-Type -TypeDefinition @'
+Import-RcsCompiledType 'RcsNative' @'
 using System;
 using System.Runtime.InteropServices;
 public static class RcsNative {
@@ -1493,16 +1511,27 @@ $script:RcsTaskPath = '\RoboCopy Studio Pro\'
 
 # Task Scheduler is read through its own COM interface. Get-ScheduledTask can return nothing at all for a folder
 # (without an error) when it can't convert one of its tasks, which made saved schedules look missing.
-function Get-RcsTaskFolder {
+function Get-RcsTaskFolder([string]$Path = '') {
+    if (-not $Path) { $Path = $script:RcsTaskPath.TrimEnd('\') }
     $svc = New-Object -ComObject Schedule.Service
     $svc.Connect()
-    try { return $svc.GetFolder($script:RcsTaskPath.TrimEnd('\')) } catch { return $null }
+    try { return $svc.GetFolder($Path) } catch { return $null }
+}
+function Test-RcsElevated { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+# Creating this schedule needs admin rights only when it runs as Local System or as someone else.
+function Test-RcsTaskNeedsAdmin {
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    if (-not $acct -or $acct -eq 'SYSTEM') { return $true }
+    return -not ($acct -ieq (Get-RcsMyAccount))
 }
 function Get-RcsTaskList {
+    $tasks = @()
     $f = Get-RcsTaskFolder
-    if (-not $f) { return @() }
+    if ($f) { $tasks += @($f.GetTasks(1)) }
+    $root = Get-RcsTaskFolder '\'
+    if ($root) { $tasks += @($root.GetTasks(1) | Where-Object { $_.Name -like 'RoboCopy Studio Pro - *' }) }
     $out = @()
-    foreach ($t in @($f.GetTasks(1))) {
+    foreach ($t in $tasks) {
         $next = $null; $last = $null
         try { if ($t.NextRunTime.Year -gt 2000) { $next = [datetime]$t.NextRunTime } } catch {}
         try { if ($t.LastRunTime.Year -gt 2000) { $last = [datetime]$t.LastRunTime } } catch {}
@@ -1513,9 +1542,10 @@ function Get-RcsTaskList {
     return $out
 }
 function Unregister-RcsJobTask($Job) {
-    $f = Get-RcsTaskFolder
-    if (-not $f) { return }
-    foreach ($t in @($f.GetTasks(1))) { if ($t.Name -like "RoboCopy Studio Pro - $($Job.Id) - *") { $f.DeleteTask($t.Name, 0) } }
+    foreach ($f in @((Get-RcsTaskFolder), (Get-RcsTaskFolder '\'))) {
+        if (-not $f) { continue }
+        foreach ($t in @($f.GetTasks(1))) { if ($t.Name -like "RoboCopy Studio Pro - $($Job.Id) - *") { $f.DeleteTask($t.Name, 0) } }
+    }
 }
 
 # $Credential: required when the task runs as a named account (not SYSTEM).
@@ -1544,24 +1574,34 @@ function Register-RcsJobTask($Job, [pscredential]$Credential = $null) {
     $desc = "Runs '$($Job.Name)' with $script:AppName from $(Get-RcsScriptPath). Moving the script breaks this task; re-save the job's schedule after moving."
     $acct = ([string]$script:Settings.TaskAccount).Trim()
     $logon = Get-RcsTaskLogon
+    $lvl = $(if (Test-RcsElevated) { 'Highest' } else { 'Limited' })   # 'Highest' needs admin rights; your own tasks don't
     if ($logon -eq 'SYSTEM') {
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $task = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $desc
-        return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -InputObject $task -Force -ErrorAction Stop
+        return Register-RcsTaskInFolder @{ TaskName = $name; InputObject = $task; Force = $true }
     }
     if ($logon -eq 'Interactive') {
         # Runs in that user's own session with their own access to shares; no password is stored. A tiny launcher keeps the console hidden.
         $vbs = Write-RcsHiddenLauncher $exe
         $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\wscript.exe') -Argument ('//B //Nologo "{0}" {1}' -f $vbs, [int]$Job.Id) -WorkingDirectory (Split-Path -Parent (Get-RcsScriptPath))
-        $lvl = $(if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'Highest' } else { 'Limited' })
         $principal = New-ScheduledTaskPrincipal -UserId $acct -LogonType Interactive -RunLevel $lvl
         $task = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description ($desc + ' Runs only while ' + $acct + ' is signed in.')
-        return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -InputObject $task -Force -ErrorAction Stop
+        return Register-RcsTaskInFolder @{ TaskName = $name; InputObject = $task; Force = $true }
     }
     if (-not $Credential) { throw "A password for $acct is needed to schedule this job." }
     # Windows Task Scheduler stores the password; this app never does.
-    return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -Action $action -Trigger $trigger -Settings $settings -Description $desc `
-        -User $Credential.UserName -Password ($Credential.GetNetworkCredential().Password) -RunLevel Highest -Force -ErrorAction Stop
+    return Register-RcsTaskInFolder @{ TaskName = $name; Action = $action; Trigger = $trigger; Settings = $settings; Description = $desc
+        User = $Credential.UserName; Password = ($Credential.GetNetworkCredential().Password); RunLevel = $lvl; Force = $true }
+}
+
+# Registers in the app's Task Scheduler folder. Without admin rights Windows may not let you create that folder;
+# then the task goes in the top level (still named "RoboCopy Studio Pro - ..."), where you may create tasks for yourself.
+function Register-RcsTaskInFolder([hashtable]$P) {
+    try { return Register-ScheduledTask @P -TaskPath $script:RcsTaskPath -ErrorAction Stop }
+    catch {
+        if (Test-RcsElevated) { throw }
+        return Register-ScheduledTask @P -TaskPath '\' -ErrorAction Stop
+    }
 }
 
 # Starts a scheduled run with no console window flashing up (used for tasks that run in a signed-in user's session).
@@ -2421,7 +2461,7 @@ $script:RcsMainXaml = @'
                     <ComboBoxItem Content="Any account on this computer (needed if scheduled jobs run as another account)"/>
                   </ComboBox>
                   <CheckBox Grid.Row="7" Grid.ColumnSpan="2" x:Name="ChkDestGuard" Content="Never run two jobs that write to the same destination at the same time"/>
-                  <CheckBox Grid.Row="8" Grid.ColumnSpan="2" x:Name="ChkAlwaysAdmin" Margin="0,6,0,0" Content="Always start as administrator (needed to create schedules; Windows asks each time the app opens). On by default once a job has a schedule."/>
+                  <CheckBox Grid.Row="8" Grid.ColumnSpan="2" x:Name="ChkAlwaysAdmin" Margin="0,6,0,0" Content="Start as administrator (recommended: Windows asks each time the app opens, and schedules can always be saved). Off: only when a schedule runs as Local System or another account."/>
                 </Grid>
               </StackPanel>
             </Border>
@@ -3205,10 +3245,13 @@ function New-RcsDesktopShortcut {
 
 # Command that starts this app with no console window at all. conhost --headless (Windows 10 1809+ / 11) runs
 # PowerShell without ever drawing a window; older systems fall back to -WindowStyle Hidden (a brief flash).
-function Get-RcsHiddenLaunch {
+function Get-RcsHiddenLaunch([switch]$ForRestart) {
+    # -ForRestart: the relaunch that asks for administrator rights (marked so it never asks again).
+    # Started from the portable exe: go through it, so Windows' prompt shows RoboCopy Studio Pro.
+    if ($env:RCS_LAUNCHER -and (Test-Path -LiteralPath $env:RCS_LAUNCHER)) { return [pscustomobject]@{ File = $env:RCS_LAUNCHER; Args = $(if ($ForRestart) { '--elevated' } else { '' }) } }
     $ps = (Get-Process -Id $PID).Path
     if ($ps -notmatch '(?i)(powershell|pwsh)\.exe$') { $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
-    $psArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Get-RcsScriptPath) + '"'
+    $psArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Get-RcsScriptPath) + '" -DataDir "' + $script:DataDir + '"' + $(if ($ForRestart) { ' -Elevated' } else { '' })   # same data folder (the portable exe keeps it beside the exe)
     $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
     $build = [Environment]::OSVersion.Version.Build
     if ((Test-Path -LiteralPath $conhost) -and $build -ge 17763) {
@@ -3222,7 +3265,7 @@ function Restart-RcsAsAdmin {
     if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) {
         Show-RcsMessage 'Jobs are running. Stop them or let them finish before restarting as administrator.' | Out-Null; return
     }
-    $l = Get-RcsHiddenLaunch
+    $l = Get-RcsHiddenLaunch -ForRestart
     try { Start-Process -FilePath $l.File -ArgumentList $l.Args -Verb RunAs -WindowStyle Hidden | Out-Null }
     catch { Show-RcsMessage 'Restart as administrator was cancelled.' | Out-Null; return }
     $script:Main.Close()
@@ -4172,9 +4215,9 @@ function Edit-RcsJobUi($Job) {
 function Sync-RcsSchedule($Job) {
     try {
         if ($Job.ScheduleType -eq 'Manual') { Unregister-RcsJobTask $Job; return }
-        if (-not (Test-RcsIsAdmin)) {
-            $ans = Show-RcsMessage "The job was saved, but creating its schedule needs administrator rights.`n`nRestart RoboCopy Studio Pro as administrator now? Then open the job and save it again.`n`nThe app will also start as administrator from now on (you can turn that off in Settings > General)." 'Schedule not created' 'YesNo' 'Warning'
-            if ($ans -eq 'Yes') { $script:Settings.StartAsAdmin = $true; Save-RcsSettings; Restart-RcsAsAdmin }
+        if (-not (Test-RcsIsAdmin) -and (Test-RcsTaskNeedsAdmin)) {
+            $ans = Show-RcsMessage "The job was saved, but its schedule runs as $(Get-RcsTaskAccountText), and creating that needs administrator rights.`n`nRestart RoboCopy Studio Pro as administrator now? Then open the job and save it again.`n`nTip: schedules that run as you (Set Schedule > Run as: Me) need no administrator rights." 'Schedule not created' 'YesNo' 'Warning'
+            if ($ans -eq 'Yes') { Restart-RcsAsAdmin }
             return
         }
         if ($Job.Mode -in @('Mirror','Move')) {
@@ -4224,6 +4267,13 @@ function Sync-RcsSchedule($Job) {
         }
     } catch {
         $why = $_.Exception.Message
+        if (-not (Test-RcsIsAdmin) -and ($why -match 'denied|0x80070005' -or $_.Exception.HResult -eq -2147024891)) {
+            # Usually a task made earlier by an administrator window, which a normal window may not change; or a PC that only lets admins create tasks.
+            $ans = Show-RcsMessage "Windows didn't let this window change the schedule (access is denied). That happens when the job's schedule was created earlier by an administrator window, or when this PC only lets administrators create scheduled tasks.`n`nRestart RoboCopy Studio Pro as administrator now? Then open the job and save it again." 'Schedule needs administrator rights' 'YesNo' 'Warning'
+            try { Add-Content -LiteralPath (Join-Path $script:DataDir 'schedule-errors.log') -Value ("{0}  job {1} ({2}): {3}" -f (Get-Date).ToString('s'), $Job.Id, $Job.Name, $why) -Encoding UTF8 } catch {}
+            if ($ans -eq 'Yes') { Restart-RcsAsAdmin }
+            return
+        }
         try { Add-Content -LiteralPath (Join-Path $script:DataDir 'schedule-errors.log') -Value ("{0}  job {1} ({2}), run as {3}: {4}" -f (Get-Date).ToString('s'), $Job.Id, $Job.Name, (Get-RcsTaskAccountText), $why) -Encoding UTF8 } catch {}
         Show-RcsMessage "The job was saved, but Windows refused its schedule:`n`n$why`n`nRun as: $(Get-RcsTaskAccountText). The details are also in schedule-errors.log in the data folder." 'Schedule' 'OK' 'Warning' | Out-Null
     }
@@ -4565,7 +4615,7 @@ function Update-RcsSettingsUi {
     $M.TxtLogFolder.Text = $s.LogFolder; $M.TxtHistDays.Text = [string]$s.HistoryKeepDays
     $M.CmbSecretScope.SelectedIndex = $(if ($s.SecretScope -eq 'LocalMachine') { 1 } else { 0 })
     $M.ChkDestGuard.IsChecked = [bool]$s.SameDestinationGuard
-    $M.ChkAlwaysAdmin.IsChecked = (Test-RcsWantAdmin)
+    $M.ChkAlwaysAdmin.IsChecked = ($s.StartElevated -ne $false)
     $M.TxtBackupDays.Text = [string]$s.AutoBackupDays; $M.TxtBackupFolder.Text = $s.BackupFolder
     $me = Get-RcsMyAccount
     $M.RbTaskMe.Content = "My account ($me) — uses my access to shares"
@@ -4598,7 +4648,7 @@ function Save-RcsSettingsUi {
     }
     $s.SecretScope = $newScope
     $s.SameDestinationGuard = [bool]$M.ChkDestGuard.IsChecked
-    if ([bool]$M.ChkAlwaysAdmin.IsChecked -ne (Test-RcsWantAdmin)) { $s.StartAsAdmin = [bool]$M.ChkAlwaysAdmin.IsChecked }   # only an actual change is remembered
+    $s.StartElevated = [bool]$M.ChkAlwaysAdmin.IsChecked
     $s.AutoBackupDays = [Math]::Max(0, (ConvertTo-RcsInt $M.TxtBackupDays.Text 0)); $s.BackupFolder = $M.TxtBackupFolder.Text.Trim()
     $oldTask = "$($s.TaskAccount)|$($s.TaskOnlySignedIn)"
     $s.TaskAccount = $(if ($M.RbTaskMe.IsChecked) { Get-RcsMyAccount } elseif ($M.RbTaskUser.IsChecked -and $M.TxtTaskAccount.Text.Trim()) { $M.TxtTaskAccount.Text.Trim() } else { 'SYSTEM' })
@@ -4900,15 +4950,15 @@ if ($RunJob -gt 0) {
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $exe = (Get-Process -Id $PID).Path
     $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
-    $psArgs = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script:RcsScriptPath + '"'
+    $psArgs = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script:RcsScriptPath + '" -DataDir "' + $script:DataDir + '"' + $(if ($Elevated) { ' -Elevated' } else { '' })
     if ((Test-Path -LiteralPath $conhost) -and [Environment]::OSVersion.Version.Build -ge 17763) { Start-Process -FilePath $conhost -ArgumentList ('--headless "' + $exe + '" ' + $psArgs) }
     else { Start-Process -FilePath $exe -ArgumentList $psArgs -WindowStyle Hidden }
     return
 }
 
 # 'Always start as administrator': relaunch elevated. If the Windows prompt is cancelled, carry on without admin rights.
-if ((Test-RcsWantAdmin) -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $l = Get-RcsHiddenLaunch
+if (-not $Elevated -and -not $env:RCS_NO_ELEVATE -and (Test-RcsWantAdmin) -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $l = Get-RcsHiddenLaunch -ForRestart
     $started = $false
     try { Start-Process -FilePath $l.File -ArgumentList $l.Args -Verb RunAs -WindowStyle Hidden | Out-Null; $started = $true } catch {}
     if ($started) { return }
@@ -4916,7 +4966,7 @@ if ((Test-RcsWantAdmin) -and -not ([Security.Principal.WindowsPrincipal][Securit
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms
 if (-not ('RcsShell' -as [type]) -or -not ([type]'RcsShell').GetMethod('HideOwnConsole')) {
-    Add-Type -TypeDefinition @'
+    Import-RcsCompiledType 'RcsShell' @'
 using System;
 using System.Runtime.InteropServices;
 public static class RcsShell {
