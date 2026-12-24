@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.3.2-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.4.1-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -31,7 +31,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 | **Dry runs** | Simulate any job to see every file it would copy or delete before anything changes. |
 | **Protected deletes** | Mirror and Move jobs always show the delete list and require typed confirmation before they run. |
 | **Concurrent jobs** | Run several jobs at once with pause, resume and stop. Progress shows the percentage, files and data copied of the total, live speed, and time left. |
-| **Scheduling and alerts** | Schedule jobs with Windows Task Scheduler, as Local System or a service account, and send email notifications through your SMTP server. |
+| **Scheduling and alerts** | Schedule jobs with Windows Task Scheduler as your own account, a service account or Local System, watch scheduled runs live from the app, and send email notifications through your SMTP server. |
 | **Network credentials** | Save accounts for `\\server\share` paths; passwords are encrypted by Windows (DPAPI). |
 | **Run history** | Every run is recorded with its result, file counts and a plain-language explanation of the exit code. |
 | **Portable jobs** | Export jobs and import them on another computer. |
@@ -71,7 +71,7 @@ The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)
 
 ## Versioning
 
-The current release is **1.3.2** (December 19, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.4.1** (December 24, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
 To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 

@@ -53,8 +53,8 @@ if (-not $LibraryOnly -and $RunJob -le 0) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.3.2'
-$script:AppReleaseDate = '2026-12-19'
+$script:AppVersion     = '1.4.1'
+$script:AppReleaseDate = '2026-12-24'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
 
@@ -172,6 +172,28 @@ function ConvertTo-RcsMachineSecret([string]$Enc) {
     return 'M:' + [Convert]::ToBase64String($bytes)
 }
 # True when scheduled runs use an account other than the one running this app.
+# The next time (today or tomorrow) at the same time of day as $At.
+function Get-RcsNextAt([datetime]$At) {
+    $t = (Get-Date).Date + $At.TimeOfDay
+    if ($t -le (Get-Date).AddMinutes(1)) { $t = $t.AddDays(1) }
+    return $t
+}
+function Get-RcsMyAccount { return "$([Environment]::UserDomainName)\$([Environment]::UserName)" }
+# How scheduled runs log on: SYSTEM, Interactive (that user, only while signed in, no password) or Password (that user, any time).
+function Get-RcsTaskLogon {
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    if (-not $acct -or $acct -eq 'SYSTEM') { return 'SYSTEM' }
+    if ($script:Settings.TaskOnlySignedIn) { return 'Interactive' }
+    return 'Password'
+}
+function Get-RcsTaskAccountText {
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    switch (Get-RcsTaskLogon) {
+        'SYSTEM'      { 'Local System (shares are reached as the computer account)' }
+        'Interactive' { "$acct, only while signed in" }
+        default       { "$acct, even when signed out" }
+    }
+}
 function Test-RcsTaskRunsAsOtherAccount {
     $acct = ([string]$script:Settings.TaskAccount).Trim()
     if (-not $acct -or $acct -eq 'SYSTEM') { return $true }
@@ -196,6 +218,7 @@ function New-RcsDefaultSettings {
         Theme                = 'Light'
         SecretScope          = 'CurrentUser'
         TaskAccount          = 'SYSTEM'
+        TaskOnlySignedIn     = $true     # for a user account: run only while it's signed in (no password stored)
         SameDestinationGuard = $true
         HistoryKeepDays      = 365
         AutoBackupDays       = 0
@@ -596,6 +619,17 @@ function Get-RcsIssues($Job) {
     if ($Job.Mode -eq 'All') { [void]$I.Add((New-RcsIssue 'Info' 'Everything is recopied' 'Unchanged files are copied again, so every run takes as long as the first.')) }
     if ($Job.Verify -and $Job.Mode -eq 'Move') { [void]$I.Add((New-RcsIssue 'Info' 'Move: only existence and size are checked' 'The source file is gone after a move, so checksums can''t be compared.')) }
     elseif ($Job.Verify) { [void]$I.Add((New-RcsIssue 'Info' 'Checksums add time' 'Each copied file is read again on both sides.')) }
+    if ($Job.ScheduleType -eq 'Once') {
+        $at = $null; try { $at = ConvertFrom-RcsScheduleText ([string]$Job.ScheduleStart) } catch {}
+        if ($at -and $at -le (Get-Date)) {
+            $next = Get-RcsNextAt $at
+            [void]$I.Add((New-RcsIssue 'Error' 'Run once time has already passed' "It's set for $($at.ToString('ddd M/d h:mm tt')), which is in the past, so Windows would start it straight away. Pick a later date or time." "Move to $($next.ToString('ddd M/d h:mm tt'))" {
+                param($j)
+                $a = ConvertFrom-RcsScheduleText ([string]$j.ScheduleStart)
+                $j.ScheduleStart = (Get-RcsNextAt $a).ToString('yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture)
+            }))
+        }
+    }
     if ($Job.ScheduleType -ne 'Manual' -and (Test-RcsTaskRunsAsOtherAccount)) {
         $credNames = @($Job.SourceCred, $Job.DestCred) | Where-Object { $_ }
         $userScoped = @($script:Settings.Credentials | Where-Object { $credNames -contains $_.Name -and ([string]$_.PasswordEnc).StartsWith('U:') })
@@ -617,7 +651,12 @@ function Get-RcsIssues($Job) {
             $bare = @()
             if ($src -match '^\\\\' -and -not $Job.SourceCred) { $bare += 'source' }
             if ($dst -match '^\\\\' -and -not $Job.DestCred) { $bare += 'destination' }
-            if ($bare.Count) { [void]$I.Add((New-RcsIssue 'Info' 'Shares are reached as this computer' "Scheduled runs use Local System, which connects to the $($bare -join ' and ') share as the computer account (DOMAIN\$env:COMPUTERNAME`$). Give that account access on the share, pick a saved credential, or run schedules as a service account (Settings > Scheduled runs).")) }
+            if ($bare.Count) { [void]$I.Add((New-RcsIssue 'Warning' 'Scheduled run won''t have your access to the share' "Schedules run as Local System, so the $($bare -join ' and ') share sees the computer account (DOMAIN\$env:COMPUTERNAME`$), not you, and the run usually fails with 'Source isn't reachable'. The fix runs schedules as your own account while you're signed in (Settings > Scheduled runs has more choices)." 'Run schedules as me' {
+                param($j)
+                $script:Settings.TaskAccount = Get-RcsMyAccount; $script:Settings.TaskOnlySignedIn = $true
+                Save-RcsSettings
+                $script:RcsRunAsChanged = $true
+            })) }
         }
     }
     return $I.ToArray()   # callers wrap in @(); returning the array (not ,$I) keeps .Count / indexing correct
@@ -1208,6 +1247,7 @@ function Remove-RcsOldLogs($Job) {
 }
 
 function Stop-RcsRun($Run) {
+    if ($Run.External) { $Run.StopRequested = $true; $Run.StateText = 'Stopping'; Send-RcsLiveControl $Run 'stop'; return }
     $Run.StopRequested = $true
     $Run.StateText = 'Stopping'
     $p = $Run.Process
@@ -1218,12 +1258,14 @@ function Stop-RcsRun($Run) {
 }
 
 function Suspend-RcsRun($Run) {
+    if ($Run.External) { Send-RcsLiveControl $Run 'pause'; return $true }
     $p = $Run.Process
     if (-not $p -or $Run.Paused) { return $false }
     if ([RcsNative]::NtSuspendProcess($p.Handle) -eq 0) { $Run.Paused = $true; $Run.State = 'Paused'; $Run.StateText = 'Paused'; return $true }
     return $false
 }
 function Resume-RcsRun($Run) {
+    if ($Run.External) { Send-RcsLiveControl $Run 'resume'; return $true }
     $p = $Run.Process
     if (-not $p -or -not $Run.Paused) { return $false }
     if ([RcsNative]::NtResumeProcess($p.Handle) -eq 0) { $Run.Paused = $false; $Run.State = 'Running'; $Run.StateText = 'Running'; return $true }
@@ -1233,8 +1275,8 @@ function Resume-RcsRun($Run) {
 
 #region ===== Background runner (UI) =====
 # Each run gets its own runspace that dot-sources this script in library mode, so the UI never blocks.
-function Start-RcsBackgroundRun($Job, [bool]$Simulate, $KnownTotals = $null) {
-    $run = New-RcsRun $Job $Simulate
+function Start-RcsBackgroundRun($Job, [bool]$Simulate, $KnownTotals = $null, $Run = $null) {
+    $run = $(if ($Run) { $Run } else { New-RcsRun $Job $Simulate })
     # Totals already counted (the review dry run before a Mirror or Move): no need to count again.
     if ($KnownTotals) { $run.TotalFiles = [long]$KnownTotals.Files; $run.TotalBytes = [long]$KnownTotals.Bytes }
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -1268,6 +1310,106 @@ function Complete-RcsBackgroundRun($Run) {
         }
         if ($Run.Runspace) { $Run.Runspace.Close(); $Run.Runspace.Dispose(); $Run.Runspace = $null }
     } catch {}
+}
+#endregion
+
+#region ===== Live status for runs started outside the window (scheduled runs) =====
+# A scheduled run is a separate process. It writes live\<job id>.json about once a second, so an open window can show it as
+# running, with the same progress window as its own runs. The window sends stop/pause/resume/skip through live\<job id>.ctl.
+$script:RcsLiveSkip = @('Process','PowerShell','Runspace','AsyncResult','Lines','EstimateProcess','IoBase','Samples','ExtraItems','CopiedFiles','Errors','JobSnapshot','UiLines','Job')
+$script:RcsLiveDates = @('Started','Ended','CopyStarted','Updated')
+function Get-RcsLiveDir { return (Join-Path $script:DataDir 'live') }
+
+function Write-RcsLiveStatus($Run, $Tail, [long]$Seq) {
+    $o = [ordered]@{}
+    foreach ($k in @($Run.Keys)) {
+        if ($script:RcsLiveSkip -contains $k) { continue }
+        $v = $Run[$k]
+        if ($null -eq $v -or $v -is [string] -or $v -is [bool] -or $v -is [int] -or $v -is [long] -or $v -is [double]) { $o[$k] = $v }
+        elseif ($v -is [datetime]) { $o[$k] = $v.ToString('o') }
+        elseif ($k -like 'Footer*') { $o[$k] = $v }
+    }
+    $o.HostPid = $PID; $o.Updated = (Get-Date).ToString('o'); $o.LineSeq = $Seq; $o.Tail = @($Tail)
+    $dir = Get-RcsLiveDir
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    $f = Join-Path $dir ("{0}.json" -f [int]$Run.JobId); $tmp = "$f.tmp"
+    [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Depth 4 -Compress), [Text.Encoding]::UTF8)
+    try { [IO.File]::Copy($tmp, $f, $true) } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+# Runs the job in a background runspace and publishes its live status until it finishes (used for scheduled runs).
+function Invoke-RcsWatchedRun($Run, $Job) {
+    $Run.Headless = $true
+    $Run = Start-RcsBackgroundRun $Job $false $null $Run
+    $tail = New-Object System.Collections.Generic.Queue[string]; $seq = [long]0
+    $ctl = Join-Path (Get-RcsLiveDir) ("{0}.ctl" -f [int]$Job.Id)
+    Remove-Item -LiteralPath $ctl -Force -ErrorAction SilentlyContinue
+    $drain = { $l = $null; while ($Run.Lines.TryDequeue([ref]$l)) { $script:RcsSeq++; $tail.Enqueue($l); if ($tail.Count -gt 300) { [void]$tail.Dequeue() } } }
+    $script:RcsSeq = [long]0
+    while (-not $Run.AsyncResult.IsCompleted) {
+        & $drain
+        try { Update-RcsRunRate $Run } catch {}
+        if (Test-Path -LiteralPath $ctl) {
+            $c = ''; try { $c = ([IO.File]::ReadAllText($ctl)).Trim() } catch {}
+            Remove-Item -LiteralPath $ctl -Force -ErrorAction SilentlyContinue
+            switch ($c) { 'stop' { Stop-RcsRun $Run } 'pause' { [void](Suspend-RcsRun $Run) } 'resume' { [void](Resume-RcsRun $Run) } 'skip' { $Run.SkipEstimate = $true } }
+        }
+        try { Write-RcsLiveStatus $Run $tail $script:RcsSeq } catch {}
+        Start-Sleep -Milliseconds 700
+    }
+    Complete-RcsBackgroundRun $Run
+    & $drain
+    if (-not $Run.Done) { $Run.Done = $true; if (-not $Run.Result) { $Run.Result = 'Failed'; $Run.State = 'Failed' } }
+    try { Write-RcsLiveStatus $Run $tail $script:RcsSeq } catch {}
+    return $Run
+}
+
+function Send-RcsLiveControl($Run, [string]$Command) {
+    $dir = Get-RcsLiveDir
+    try { [IO.File]::WriteAllText((Join-Path $dir ("{0}.ctl" -f [int]$Run.JobId)), $Command) } catch {}
+}
+
+# Window side: pick up scheduled runs from live\*.json. Returns $true when the list of runs changed.
+function Sync-RcsExternalRuns {
+    $dir = Get-RcsLiveDir
+    if (-not (Test-Path -LiteralPath $dir)) { return $false }
+    $changed = $false
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $s = $null; try { $s = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { continue }
+        if (-not $s -or -not $s.JobId) { continue }
+        $id = [int]$s.JobId
+        $upd = $s.Updated; if ($upd -isnot [datetime]) { try { $upd = [datetime]::Parse([string]$upd, $null, [Globalization.DateTimeStyles]::RoundtripKind) } catch { $upd = $f.LastWriteTime } }
+        $alive = $false; try { $alive = [bool](Get-Process -Id ([int]$s.HostPid) -ErrorAction Stop) } catch {}
+        $r = $script:Runs[$id]
+        $mine = $r -and $r.External -and $r.RunId -eq $s.RunId
+        if ($r -and -not $r.External -and -not $r.Finalized) { continue }       # this window is running the job itself
+        if (-not $s.Done -and (-not $alive -or ((Get-Date) - $upd).TotalMinutes -gt 3)) {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue       # left behind by a run that crashed
+            if ($mine -and -not $r.Finalized) { $r.Done = $true; if (-not $r.Result) { $r.Result = 'Failed'; $r.State = 'Failed'; $r.Meaning = 'the scheduled run stopped unexpectedly' } }
+            continue
+        }
+        if ($s.Done -and -not $mine) {
+            if (((Get-Date) - $upd).TotalMinutes -gt 2) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+            continue
+        }
+        if (-not $mine) {
+            $r = [hashtable]::Synchronized(@{})
+            $r.External = $true; $r.LineSeq = [long]0; $r.Finalized = $false
+            $r.Lines = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+            $script:Runs[$id] = $r; $changed = $true
+        }
+        foreach ($p in $s.PSObject.Properties) {
+            if ($p.Name -in @('Tail','LineSeq','Updated','HostPid')) { continue }
+            $v = $p.Value
+            if ($script:RcsLiveDates -contains $p.Name -and $v -and $v -isnot [datetime]) { try { $v = [datetime]::Parse([string]$v, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() } catch { $v = $null } }
+            $r[$p.Name] = $v
+        }
+        $tail = @($s.Tail); $new = [long]$s.LineSeq - [long]$r.LineSeq
+        if ($new -gt 0) { foreach ($l in @($tail | Select-Object -Last ([int][Math]::Min($new, $tail.Count)))) { $r.Lines.Enqueue([string]$l) } }
+        $r.LineSeq = [long]$s.LineSeq
+        if ($s.Done) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue; $changed = $true }
+    }
+    return $changed
 }
 #endregion
 
@@ -1370,16 +1512,40 @@ function Register-RcsJobTask($Job, [pscredential]$Credential = $null) {
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $name = Get-RcsTaskName $Job
     $desc = "Runs '$($Job.Name)' with $script:AppName from $(Get-RcsScriptPath). Moving the script breaks this task; re-save the job's schedule after moving."
-    $acct = [string]$script:Settings.TaskAccount
-    if ([string]::IsNullOrWhiteSpace($acct) -or $acct -eq 'SYSTEM') {
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    $logon = Get-RcsTaskLogon
+    if ($logon -eq 'SYSTEM') {
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $task = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $desc
+        return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -InputObject $task -Force
+    }
+    if ($logon -eq 'Interactive') {
+        # Runs in that user's own session with their own access to shares; no password is stored. A tiny launcher keeps the console hidden.
+        $vbs = Write-RcsHiddenLauncher $exe
+        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\wscript.exe') -Argument ('//B //Nologo "{0}" {1}' -f $vbs, [int]$Job.Id) -WorkingDirectory (Split-Path -Parent (Get-RcsScriptPath))
+        $lvl = $(if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'Highest' } else { 'Limited' })
+        $principal = New-ScheduledTaskPrincipal -UserId $acct -LogonType Interactive -RunLevel $lvl
+        $task = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description ($desc + ' Runs only while ' + $acct + ' is signed in.')
         return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -InputObject $task -Force
     }
     if (-not $Credential) { throw "A password for $acct is needed to schedule this job." }
     # Windows Task Scheduler stores the password; this app never does.
     return Register-ScheduledTask -TaskName $name -TaskPath $script:RcsTaskPath -Action $action -Trigger $trigger -Settings $settings -Description $desc `
         -User $Credential.UserName -Password ($Credential.GetNetworkCredential().Password) -RunLevel Highest -Force
+}
+
+# Starts a scheduled run with no console window flashing up (used for tasks that run in a signed-in user's session).
+function Write-RcsHiddenLauncher([string]$Exe) {
+    $p = Join-Path $script:DataDir 'run-hidden.vbs'
+    $cmd = ('"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}" -RunJob ' -f $Exe, (Get-RcsScriptPath)) -replace '"', '""'
+    $dd = ([string]$script:DataDir) -replace '"', '""'
+    $lines = @(
+        "' $script:AppName starts a scheduled job without a console window. Rewritten each time a schedule is saved.",
+        'If WScript.Arguments.Count < 1 Then WScript.Quit 2',
+        ('WScript.Quit CreateObject("WScript.Shell").Run("{0}" & CLng(WScript.Arguments(0)) & " -DataDir ""{1}""", 0, True)' -f $cmd, $dd)
+    )
+    [IO.File]::WriteAllText($p, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::Unicode)
+    return $p
 }
 
 function ConvertFrom-RcsScheduleText([string]$Text) {
@@ -1419,10 +1585,14 @@ function Get-RcsNextRunText($Job) {
     if ($Job.ScheduleType -eq 'Manual') { return '' }
     try {
         $t = Get-RcsJobTask $Job
-        if (-not $t) { return 'Not scheduled' }
+        if (-not $t) { return 'Not scheduled (save the job to create it)' }
         if ($t.State -eq 'Disabled') { return 'Paused' }
         $i = $t | Get-ScheduledTaskInfo
         if ($i.NextRunTime) { return $i.NextRunTime.ToString('ddd M/d h:mm tt') }
+        if ($Job.ScheduleType -eq 'Once') {
+            $ran = $i.LastRunTime -and $i.LastRunTime.Year -gt 2000 -and $i.LastRunTime -le (Get-Date)
+            return $(if ($ran) { 'Done (one time)' } else { 'Waiting to start' })
+        }
         return '—'
     } catch { return '' }
 }
@@ -1605,8 +1775,8 @@ function Invoke-RcsHeadless([int]$JobId) {
         }
     }
     $run = New-RcsRun $job $false
-    $run.NoQueue = $true
-    $run = Invoke-RcsRunCore $run $job
+    if ($job.Mode -eq 'Mirror' -and $sim -and $sim['FooterFiles'] -and $sim['FooterBytes']) { $run.TotalFiles = [long]$sim['FooterFiles'].Copied; $run.TotalBytes = [long]$sim['FooterBytes'].Copied }
+    $run = Invoke-RcsWatchedRun $run $job      # runs in the background and publishes live progress for an open window
     if ($null -eq $run.ExitCode) { return 99 }
     return [int]$run.ExitCode
 }
@@ -2225,12 +2395,17 @@ $script:RcsMainXaml = @'
               <StackPanel>
                 <TextBlock Style="{StaticResource H2}" Text="Background runs (Task Scheduler)"/>
                 <TextBlock Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,8" Text="Portable: no service is installed. Scheduled jobs are Windows scheduled tasks that start this script in the background. If you move the script, open each scheduled job and save it again."/>
-                <RadioButton x:Name="RbTaskSystem" Content="Local System account" GroupName="acct"/>
-                <StackPanel Orientation="Horizontal">
-                  <RadioButton x:Name="RbTaskUser" Content="This account:" GroupName="acct"/>
-                  <TextBox x:Name="TxtTaskAccount" Width="220" FontFamily="Cascadia Mono, Consolas" ToolTip="DOMAIN\account — Windows will ask for its password when you save a scheduled job"/>
-                </StackPanel>
-                <TextBlock Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,4,0,8" Text="Local System reaches network shares as the computer account (DOMAIN\COMPUTER$). Use a service account if shares only allow users."/>
+                <TextBlock Text="Run scheduled jobs as" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <RadioButton x:Name="RbTaskMe" GroupName="acct" Margin="0,0,0,4"/>
+                <RadioButton x:Name="RbTaskUser" GroupName="acct" Margin="0,0,0,4">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="Another account:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="TxtTaskAccount" Width="220" FontFamily="Cascadia Mono, Consolas" ToolTip="DOMAIN\account, for example a service account"/>
+                  </StackPanel>
+                </RadioButton>
+                <RadioButton x:Name="RbTaskSystem" Content="Local System" GroupName="acct" Margin="0,0,0,6"/>
+                <CheckBox x:Name="ChkTaskSignedIn" Margin="22,0,0,0" Content="Only while that account is signed in (no password needed)"/>
+                <TextBlock Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,8" Text="A job's 'Logged-in user' credential means the account the schedule runs as. Choose your own account to use your access to shares. Untick 'Only while signed in' to run even when you're signed out; Windows then asks for that account's password once and keeps it, not this app. Local System reaches shares as the computer account (DOMAIN\COMPUTER$), which often has no access."/>
                 <DockPanel>
                   <TextBlock x:Name="TxtTaskStatus" VerticalAlignment="Center" Style="{StaticResource Muted}"/>
                   <Button x:Name="BtnTasksOff" DockPanel.Dock="Right" Content="Pause all schedules" Margin="8,0,0,0"/>
@@ -2573,20 +2748,24 @@ $script:RcsEditorXaml = @'
 
     <!-- bottom row: scheduling / threads / status -->
     <Grid Grid.Row="2">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="430"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="470"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
       <Border Grid.Column="0" Style="{StaticResource Sec}" Margin="0,0,10,0">
         <StackPanel>
           <TextBlock Text="Job Scheduling" Style="{StaticResource SecTitle}"/>
           <RadioButton x:Name="RbSchManual" GroupName="sch" Content="Run manually"/>
           <StackPanel Orientation="Horizontal">
-            <RadioButton x:Name="RbSchOnce" GroupName="sch" Content="Run once" Width="130"/>
-            <DatePicker x:Name="DpOnce" Width="130"/>
-            <TextBox x:Name="TxtOnceTime" Width="70" Margin="6,0,0,0" ToolTip="24-hour time, e.g. 22:00"/>
+            <RadioButton x:Name="RbSchOnce" GroupName="sch" Content="Run once" Width="115"/>
+            <DatePicker x:Name="DpOnce" Width="120"/>
+            <TextBlock Text="at" VerticalAlignment="Center" Margin="6,0,4,0"/>
+            <ComboBox x:Name="CmbOnceHour" Width="52" ToolTip="Hour"/>
+            <TextBlock Text=":" VerticalAlignment="Center" Margin="3,0"/>
+            <ComboBox x:Name="CmbOnceMin" Width="56" IsEditable="True" ToolTip="Minutes: pick or type any minute"/>
+            <ComboBox x:Name="CmbOnceAmPm" Width="58" Margin="4,0,0,0"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
-            <RadioButton x:Name="RbSchRepeat" GroupName="sch" Content="Run on schedule" Width="130"/>
+            <RadioButton x:Name="RbSchRepeat" GroupName="sch" Content="Run on schedule" Width="115"/>
             <Button x:Name="BtnSetSchedule" Content="Set Schedule…" Height="28"/>
-            <TextBlock x:Name="TxtSchSummary" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="8,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="150"/>
+            <TextBlock x:Name="TxtSchSummary" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="8,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="200"/>
           </StackPanel>
         </StackPanel>
       </Border>
@@ -2738,25 +2917,32 @@ $script:RcsEditorXaml = @'
 $script:RcsScheduleXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Set Schedule" Width="520" SizeToContent="Height" ResizeMode="NoResize"
+        Title="Set Schedule" Width="560" SizeToContent="Height" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13"
         Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}">
   <StackPanel Margin="18">
     <TextBlock Text="Run this job on a schedule" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,10"/>
     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
       <TextBlock Text="Repeat" Width="90" VerticalAlignment="Center"/>
-      <ComboBox x:Name="CmbRepeat" Width="140"><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/><ComboBoxItem Content="Hourly"/></ComboBox>
+      <ComboBox x:Name="CmbRepeat" Width="140"><ComboBoxItem Content="One time"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/><ComboBoxItem Content="Hourly"/></ComboBox>
     </StackPanel>
     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-      <TextBlock Text="Starting" Width="90" VerticalAlignment="Center"/>
+      <TextBlock Text="Date" Width="90" VerticalAlignment="Center" ToolTip="For a repeating schedule, the first day it runs"/>
       <DatePicker x:Name="DpStart" Width="140"/>
       <TextBlock Text="at" VerticalAlignment="Center" Margin="8,0,6,0"/>
-      <TextBox x:Name="TxtTime" Width="70" ToolTip="24-hour time, e.g. 22:00"/>
+      <ComboBox x:Name="CmbHour" Width="58" ToolTip="Hour"/>
+      <TextBlock Text=":" VerticalAlignment="Center" Margin="3,0"/>
+      <ComboBox x:Name="CmbMin" Width="62" IsEditable="True" ToolTip="Minutes: pick or type any minute"/>
+      <ComboBox x:Name="CmbAmPm" Width="62" Margin="4,0,0,0"/>
     </StackPanel>
     <StackPanel x:Name="PnlDays" Orientation="Horizontal" Margin="90,0,0,8">
       <CheckBox x:Name="ChkMon1" Content="Mon"/><CheckBox x:Name="ChkTue" Content="Tue"/><CheckBox x:Name="ChkWed" Content="Wed"/><CheckBox x:Name="ChkThu" Content="Thu"/><CheckBox x:Name="ChkFri" Content="Fri"/><CheckBox x:Name="ChkSat" Content="Sat"/><CheckBox x:Name="ChkSun" Content="Sun"/>
     </StackPanel>
-    <TextBlock x:Name="TxtNote" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,4,0,12"/>
+    <StackPanel Orientation="Horizontal" Margin="0,6,0,4">
+      <TextBlock Text="Run as" Width="90" VerticalAlignment="Center"/>
+      <ComboBox x:Name="CmbRunAs" Width="390"/>
+    </StackPanel>
+    <TextBlock x:Name="TxtNote" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="90,2,0,12"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
       <Button x:Name="BtnCancel" Content="Cancel" IsCancel="True" Margin="0,0,6,0" Width="90"/>
       <Button x:Name="BtnOk" Style="{StaticResource Primary}" Content="OK" IsDefault="True" Width="90"/>
@@ -3241,7 +3427,7 @@ function Show-RcsJobEditor($Job) {
     $names = 'TxtName','CmbStatus','TxtSource','TxtDest','ChkRoot','CmbSrcCred','CmbDstCred','TxtLandsIn','RbChanges','RbMirror','RbMove','RbStructure','RbAll',
              'CmbCompare','CmbNtfs','CmbThreads','TxtThreadHint','ChkEmpty','ChkDirTime','ChkAttr','ChkSecFix','ChkVss','ChkTemp','ChkMon','ChkVerify','ChkDepth','ChkAgeSize','ChkSimOnly',
              'ChkCompress','ChkUnreach','ChkZB','ChkXJ','ChkJ','GridFolderFilters','GridFileFilters','TxtFolderPattern','TxtFilePattern','CmbFileRule',
-             'RbSchManual','RbSchOnce','RbSchRepeat','DpOnce','TxtOnceTime','TxtSchSummary','CmbConcurrency',
+             'RbSchManual','RbSchOnce','RbSchRepeat','DpOnce','CmbOnceHour','CmbOnceMin','CmbOnceAmPm','TxtSchSummary','CmbConcurrency',
              'ChkMail','ChkMailOk','ChkMailWarn','ChkMailFail','ChkMailLog','CmbMailServer','TxtMailTo','TxtMailCc',
              'ChkLog','TxtLogPath','CmbLogLevel','ChkLogAppend','ChkLogSize','TxtLogMax','TxtLogKeep',
              'TxtRetries','TxtWait','TxtDepth','TxtIpg','TxtMaxAge','TxtMinAge','TxtMaxSize','TxtMinSize','TxtPre','TxtPost','CmbPostWhen','TxtExtra',
@@ -3304,9 +3490,9 @@ function Show-RcsJobEditor($Job) {
     $E.TxtFilePattern.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return') { $script:Ed.Win.FindName('BtnFileAdd').RaiseEvent((New-Object System.Windows.RoutedEventArgs ([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))); $e.Handled = $true } })
 
     # schedule
-    $w.FindName('BtnSetSchedule').Add_Click({ if (Show-RcsScheduleDialog) { $script:Ed.RbSchRepeat.IsChecked = $true; Update-RcsEditorPreview } })
+    $w.FindName('BtnSetSchedule').Add_Click({ $r = @(Show-RcsScheduleDialog)[-1]; if ($r -is [string] -and $r -eq 'Once') { $script:Ed.RbSchOnce.IsChecked = $true } elseif ($r) { $script:Ed.RbSchRepeat.IsChecked = $true }; Update-RcsEditorPreview })
     $E.RbSchRepeat.Add_PreviewMouseLeftButtonDown({ $script:Ed.PrevSch = $(if ($script:Ed.RbSchOnce.IsChecked) { 'Once' } elseif ($script:Ed.RbSchRepeat.IsChecked) { 'Repeat' } else { 'Manual' }) })
-    $E.RbSchRepeat.Add_Click({ if ($script:Ed.Sched.Type -notin @('Daily','Weekly','Hourly')) { if (-not (Show-RcsScheduleDialog)) { if ($script:Ed.PrevSch -eq 'Once') { $script:Ed.RbSchOnce.IsChecked = $true } else { $script:Ed.RbSchManual.IsChecked = $true } }; Update-RcsEditorPreview } })
+    $E.RbSchRepeat.Add_Click({ if ($script:Ed.Sched.Type -notin @('Daily','Weekly','Hourly')) { $r = @(Show-RcsScheduleDialog)[-1]; if ($r -is [string] -and $r -eq 'Once') { $script:Ed.RbSchOnce.IsChecked = $true } elseif (-not $r) { if ($script:Ed.PrevSch -eq 'Once') { $script:Ed.RbSchOnce.IsChecked = $true } else { $script:Ed.RbSchManual.IsChecked = $true } }; Update-RcsEditorPreview } })
 
     $w.FindName('BtnCopyCmd').Add_Click({ Set-RcsClipboard $script:Ed.TxtCmd.Text })
     $w.Add_LocationChanged({ $p = $script:Ed.Win.FindName('PopDetails'); if ($p.IsOpen) { $p.HorizontalOffset += 0.01; $p.HorizontalOffset -= 0.01 } })
@@ -3391,38 +3577,104 @@ function Edit-RcsCredentialUi([string]$Name, [int]$Index, $Owner) {
     if ($script:M -and (Get-Command Update-RcsSettingsUi -ErrorAction SilentlyContinue)) { try { Update-RcsSettingsUi } catch {} }
 }
 
-# Repeat schedule dialog. Edits $script:Ed.Sched; returns $true on OK.
+# Schedule dialog. Returns 'Once' (Run once boxes filled in), $true (repeat schedule in $script:Ed.Sched) or $false.
 function Show-RcsScheduleDialog {
     $E = $script:Ed
     $w = New-RcsWindow $script:RcsScheduleXaml
     $w.Owner = $E.Win
     $S = $E.Sched
     $cmb = $w.FindName('CmbRepeat')
-    $cmb.SelectedIndex = $(switch ($S.Type) { 'Weekly' { 1 } 'Hourly' { 2 } default { 0 } })
-    $w.FindName('DpStart').SelectedDate = $S.Start.Date
-    $w.FindName('TxtTime').Text = $S.Start.ToString('HH:mm')
+    $start = $S.Start
+    if ($E.RbSchOnce.IsChecked) {
+        # editing a one-time run: start from what the Run once boxes show
+        $cmb.SelectedIndex = 0
+        $d = $E.DpOnce.SelectedDate; $t = Get-RcsTimePickerValue $E.CmbOnceHour $E.CmbOnceMin $E.CmbOnceAmPm
+        if ($d -and $null -ne $t) { $start = $d.Date + $t }
+    } else { $cmb.SelectedIndex = $(switch ($S.Type) { 'Weekly' { 2 } 'Hourly' { 3 } default { 1 } }) }
+    if ($start -le (Get-Date)) { $start = Get-RcsNextAt $start }
+    $w.FindName('DpStart').SelectedDate = $start.Date
+    Initialize-RcsTimePicker $w.FindName('CmbHour') $w.FindName('CmbMin') $w.FindName('CmbAmPm') $start
     $map = [ordered]@{ ChkMon1 = 'Monday'; ChkTue = 'Tuesday'; ChkWed = 'Wednesday'; ChkThu = 'Thursday'; ChkFri = 'Friday'; ChkSat = 'Saturday'; ChkSun = 'Sunday' }
     foreach ($k in $map.Keys) { $w.FindName($k).IsChecked = (@($S.Days) -contains $map[$k]) }
-    $acct = [string]$script:Settings.TaskAccount; if (-not $acct) { $acct = 'SYSTEM' }
-    $w.FindName('TxtNote').Text = "Saved as a Windows scheduled task that runs in the background as $acct, even when nobody is signed in."
-    $upd = { $win = [System.Windows.Window]::GetWindow($this); $win.FindName('PnlDays').Visibility = $(if ($win.FindName('CmbRepeat').SelectedIndex -eq 1) { 'Visible' } else { 'Collapsed' }) }
+    # Run as: the same choice as Settings > Scheduled runs, shown here because it decides which shares the job can reach.
+    $me = Get-RcsMyAccount
+    $acct = ([string]$script:Settings.TaskAccount).Trim()
+    $opts = New-Object System.Collections.ArrayList
+    [void]$opts.Add(@{ Text = "Me ($me), only while I'm signed in"; Acct = $me; Signed = $true
+        Note = "Runs as you, with your access to shares, whenever you're signed in to this computer (a locked screen or disconnected remote session counts). No password is stored." })
+    [void]$opts.Add(@{ Text = "Me ($me), even when I'm signed out"; Acct = $me; Signed = $false
+        Note = "Runs as you, with your access to shares, signed in or not. Windows asks for your password once and keeps it, not this app; update the schedule when your password changes." })
+    [void]$opts.Add(@{ Text = 'Local System (the computer account)'; Acct = 'SYSTEM'; Signed = $true
+        Note = "Runs whether anyone is signed in or not. Network shares see the computer account (DOMAIN\$env:COMPUTERNAME`$), which often has no access to user shares." })
+    if ($acct -and $acct -ne 'SYSTEM' -and $acct -ine $me) {
+        [void]$opts.Add(@{ Text = "$acct (from Settings)" + $(if ($script:Settings.TaskOnlySignedIn) { ", only while signed in" } else { '' }); Acct = $acct; Signed = [bool]$script:Settings.TaskOnlySignedIn
+            Note = "Runs as $acct with that account's access to shares." })
+    }
+    $ra = $w.FindName('CmbRunAs')
+    foreach ($o in $opts) { [void]$ra.Items.Add($o.Text) }
+    $cur = 2
+    for ($i = 0; $i -lt $opts.Count; $i++) {
+        $o = $opts[$i]
+        if (($o.Acct -ieq $acct -or ($o.Acct -eq 'SYSTEM' -and -not $acct)) -and ($o.Acct -eq 'SYSTEM' -or $o.Signed -eq [bool]$script:Settings.TaskOnlySignedIn)) { $cur = $i; break }
+    }
+    $ra.SelectedIndex = $cur
+    $w.Tag = $opts
+    $setNote = { param($win) $o = $win.Tag[[Math]::Max(0, $win.FindName('CmbRunAs').SelectedIndex)]; $win.FindName('TxtNote').Text = $o.Note + ' This applies to all scheduled jobs.' }
+    & $setNote $w
+    $ra.Add_SelectionChanged({ $win = [System.Windows.Window]::GetWindow($this); $o = $win.Tag[[Math]::Max(0, $this.SelectedIndex)]; $win.FindName('TxtNote').Text = $o.Note + ' This applies to all scheduled jobs.' })
+    $upd = { $win = [System.Windows.Window]::GetWindow($this); $win.FindName('PnlDays').Visibility = $(if ($win.FindName('CmbRepeat').SelectedIndex -eq 2) { 'Visible' } else { 'Collapsed' }) }
     $cmb.Add_SelectionChanged($upd)
-    $w.FindName('PnlDays').Visibility = $(if ($cmb.SelectedIndex -eq 1) { 'Visible' } else { 'Collapsed' })
+    $w.FindName('PnlDays').Visibility = $(if ($cmb.SelectedIndex -eq 2) { 'Visible' } else { 'Collapsed' })
     $w.FindName('BtnOk').Add_Click({
         $win = [System.Windows.Window]::GetWindow($this)
-        $t = ConvertFrom-RcsTimeText $win.FindName('TxtTime').Text
-        if ($null -eq $t) { Show-RcsMessage 'Enter a time like 22:00.' 'Schedule' 'OK' 'Warning' $win | Out-Null; return }
-        if ($win.FindName('CmbRepeat').SelectedIndex -eq 1 -and -not @('ChkMon1','ChkTue','ChkWed','ChkThu','ChkFri','ChkSat','ChkSun' | Where-Object { $win.FindName($_).IsChecked }).Count) {
+        $t = Get-RcsTimePickerValue $win.FindName('CmbHour') $win.FindName('CmbMin') $win.FindName('CmbAmPm')
+        if ($null -eq $t) { Show-RcsMessage 'Pick an hour, minutes (0-59) and AM or PM.' 'Schedule' 'OK' 'Warning' $win | Out-Null; return }
+        $dd = $win.FindName('DpStart').SelectedDate; if (-not $dd) { $dd = (Get-Date).Date }
+        if ($win.FindName('CmbRepeat').SelectedIndex -eq 0 -and ($dd.Date + $t) -le (Get-Date)) {
+            Show-RcsMessage 'That date and time has already passed. Pick a later one.' 'Schedule' 'OK' 'Warning' $win | Out-Null; return
+        }
+        if ($win.FindName('CmbRepeat').SelectedIndex -eq 2 -and -not @('ChkMon1','ChkTue','ChkWed','ChkThu','ChkFri','ChkSat','ChkSun' | Where-Object { $win.FindName($_).IsChecked }).Count) {
             Show-RcsMessage 'Pick at least one day.' 'Schedule' 'OK' 'Warning' $win | Out-Null; return
         }
         $win.DialogResult = $true
     })
     if (-not $w.ShowDialog()) { return $false }
     $d = $w.FindName('DpStart').SelectedDate; if (-not $d) { $d = (Get-Date).Date }
-    $S.Type = @('Daily','Weekly','Hourly')[[Math]::Max(0, $cmb.SelectedIndex)]
-    $S.Start = $d.Date + (ConvertFrom-RcsTimeText $w.FindName('TxtTime').Text)
-    $S.Days = @($map.Keys | Where-Object { $w.FindName($_).IsChecked } | ForEach-Object { $map[$_] })
-    return $true
+    $when = $d.Date + (Get-RcsTimePickerValue $w.FindName('CmbHour') $w.FindName('CmbMin') $w.FindName('CmbAmPm'))
+    $kind = @('Once','Daily','Weekly','Hourly')[[Math]::Max(0, $cmb.SelectedIndex)]
+    if ($kind -eq 'Once') {
+        # one-time runs live in the editor's Run once boxes
+        $E.DpOnce.SelectedDate = $when.Date; Initialize-RcsTimePicker $E.CmbOnceHour $E.CmbOnceMin $E.CmbOnceAmPm $when
+    } else {
+        $S.Type = $kind; $S.Start = $when
+        $S.Days = @($map.Keys | Where-Object { $w.FindName($_).IsChecked } | ForEach-Object { $map[$_] })
+    }
+    $o = $opts[[Math]::Max(0, $ra.SelectedIndex)]
+    if ($o.Acct -ne $acct -or [bool]$o.Signed -ne [bool]$script:Settings.TaskOnlySignedIn) {
+        $script:Settings.TaskAccount = $o.Acct; $script:Settings.TaskOnlySignedIn = [bool]$o.Signed
+        Save-RcsSettings
+        $script:RcsRunAsChanged = $true   # other scheduled jobs are offered a refresh after this job is saved
+    }
+    return $(if ($kind -eq 'Once') { 'Once' } else { $true })
+}
+
+# Hour (1-12), minutes (pick 00-55 or type any) and AM/PM.
+function Initialize-RcsTimePicker($Hour, $Minute, $AmPm, [datetime]$Value) {
+    if (-not $Hour.Items.Count) { 1..12 | ForEach-Object { [void]$Hour.Items.Add([string]$_) } }
+    if (-not $Minute.Items.Count) { 0..11 | ForEach-Object { [void]$Minute.Items.Add(('{0:00}' -f ($_ * 5))) } }
+    if (-not $AmPm.Items.Count) { [void]$AmPm.Items.Add('AM'); [void]$AmPm.Items.Add('PM') }
+    $h12 = $Value.Hour % 12; if ($h12 -eq 0) { $h12 = 12 }
+    $Hour.SelectedIndex = $h12 - 1
+    $Minute.Text = $Value.ToString('mm')
+    $AmPm.SelectedIndex = $(if ($Value.Hour -ge 12) { 1 } else { 0 })
+}
+function Get-RcsTimePickerValue($Hour, $Minute, $AmPm) {
+    if ($Hour.SelectedIndex -lt 0 -or $AmPm.SelectedIndex -lt 0) { return $null }
+    $mt = ([string]$Minute.Text).Trim()
+    if ($mt -notmatch '^\d{1,2}$' -or [int]$mt -gt 59) { return $null }
+    $h = ($Hour.SelectedIndex + 1) % 12
+    if ($AmPm.SelectedIndex -eq 1) { $h += 12 }
+    return New-Object TimeSpan $h, ([int]$mt), 0
 }
 
 # "22:00", "9" (= 09:00), "9:30 PM" → TimeSpan, or $null.
@@ -3437,9 +3689,9 @@ function ConvertFrom-RcsTimeText([string]$Text) {
 
 function Get-RcsScheduleText($S) {
     switch ($S.Type) {
-        'Daily'  { "Daily at $($S.Start.ToString('HH:mm'))" }
-        'Hourly' { "Hourly from $($S.Start.ToString('HH:mm'))" }
-        'Weekly' { $d = @($S.Days | ForEach-Object { $_.Substring(0, 3) }) -join ' '; "$d at $($S.Start.ToString('HH:mm'))" }
+        'Daily'  { "Daily at $($S.Start.ToString('h:mm tt'))" }
+        'Hourly' { "Hourly from $($S.Start.ToString('h:mm tt'))" }
+        'Weekly' { $d = @($S.Days | ForEach-Object { $_.Substring(0, 3) }) -join ' '; "$d at $($S.Start.ToString('h:mm tt'))" }
         default  { 'Not set' }
     }
 }
@@ -3476,7 +3728,8 @@ function Write-RcsEditorFromJob($j) {
     $E.Sched = @{ Type = $(if ($j.ScheduleType -in @('Daily','Weekly','Hourly')) { $j.ScheduleType } else { '' }); Start = $dt; Days = @($j.ScheduleDays) }
     if (-not @($E.Sched.Days).Count) { $E.Sched.Days = @('Friday') }
     switch ($j.ScheduleType) { 'Once' { $E.RbSchOnce.IsChecked = $true } { $_ -in 'Daily','Weekly','Hourly' } { $E.RbSchRepeat.IsChecked = $true } default { $E.RbSchManual.IsChecked = $true } }
-    $E.DpOnce.SelectedDate = $dt.Date; $E.TxtOnceTime.Text = $dt.ToString('HH:mm')
+    $once = $dt; if ($once -le (Get-Date)) { $once = Get-RcsNextAt $dt }   # an old saved date would make 'Run once' fire straight away
+    $E.DpOnce.SelectedDate = $once.Date; Initialize-RcsTimePicker $E.CmbOnceHour $E.CmbOnceMin $E.CmbOnceAmPm $once
     $E.CmbConcurrency.SelectedIndex = $(if ($j.Concurrency -eq 'Exclusive') { 1 } else { 0 })
     $E.ChkMail.IsChecked = [bool]$j.EmailEnabled; $E.ChkMailOk.IsChecked = [bool]$j.EmailOnSuccess; $E.ChkMailWarn.IsChecked = [bool]$j.EmailOnWarning
     $E.ChkMailFail.IsChecked = [bool]$j.EmailOnFailure; $E.ChkMailLog.IsChecked = [bool]$j.EmailAttachLog
@@ -3538,7 +3791,7 @@ function Read-RcsEditorToJob {
     if ($E.RbSchOnce.IsChecked) {
         $j.ScheduleType = 'Once'
         $date = $E.DpOnce.SelectedDate; if (-not $date) { $date = (Get-Date).Date }
-        $t = ConvertFrom-RcsTimeText $E.TxtOnceTime.Text; if ($null -eq $t) { $t = [TimeSpan]::FromHours(22) }
+        $t = Get-RcsTimePickerValue $E.CmbOnceHour $E.CmbOnceMin $E.CmbOnceAmPm; if ($null -eq $t) { $t = [TimeSpan]::FromHours(22) }
         $j.ScheduleStart = ($date.Date + $t).ToString('yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture)
     } elseif ($E.RbSchRepeat.IsChecked -and $E.Sched.Type) {
         $j.ScheduleType = $E.Sched.Type
@@ -3609,7 +3862,7 @@ function Update-RcsEditorPreview {
         $E.TxtDepth.IsEnabled = [bool]$E.ChkDepth.IsChecked
         $E.TxtLogMax.IsEnabled = [bool]$E.ChkLogSize.IsChecked
         foreach ($n in 'TxtMaxAge','TxtMinAge','TxtMaxSize','TxtMinSize') { $E[$n].IsEnabled = [bool]$E.ChkAgeSize.IsChecked }
-        $E.DpOnce.IsEnabled = [bool]$E.RbSchOnce.IsChecked; $E.TxtOnceTime.IsEnabled = [bool]$E.RbSchOnce.IsChecked
+        foreach ($n in 'DpOnce','CmbOnceHour','CmbOnceMin','CmbOnceAmPm') { $E[$n].IsEnabled = [bool]$E.RbSchOnce.IsChecked }
         $E.TxtSchSummary.Text = $(if ($E.Sched.Type) { Get-RcsScheduleText $E.Sched } else { '' })
         # one-line advisor summary for the bottom bar
         $first = @($issues | Where-Object { $_.Level -eq 'Error' }) + @($issues | Where-Object { $_.Level -eq 'Warning' })
@@ -3675,6 +3928,17 @@ function New-RcsJobRow($Job) {
     }
     Update-RcsJobRow $row
     return $row
+}
+
+# Next run comes from Task Scheduler; refreshed after a schedule is saved and every 30 seconds.
+function Update-RcsNextRunTexts {
+    try { Update-RcsTaskCache } catch { $script:RcsTaskCache = @() }
+    $changed = $false
+    foreach ($r in @($script:JobRows)) {
+        $t = Get-RcsNextRunText $r.Job
+        if ($t -ne $r.NextRunText) { $r.NextRunText = $t; $changed = $true }
+    }
+    if ($changed) { $script:M.GridJobs.Items.Refresh() }
 }
 
 function Update-RcsJobRow($Row) {
@@ -3823,6 +4087,8 @@ function Edit-RcsJobUi($Job) {
     if ($idx -ge 0) { $script:Jobs[$idx] = $j } else { [void]$script:Jobs.Add($j) }
     Save-RcsJobsUi
     Sync-RcsSchedule $j
+    if ($script:RcsRunAsChanged) { $script:RcsRunAsChanged = $false; Update-RcsAllSchedulesUi $j }
+    Update-RcsNextRunTexts
     Update-RcsJobsGrid -Full
     if ($r.Action -eq 'Run') { Start-RcsJobsUi @($j) $false }
     elseif ($r.Action -eq 'Simulate') { Start-RcsJobsUi @($j) $true }
@@ -3841,13 +4107,18 @@ function Sync-RcsSchedule($Job) {
             if ($ans -ne 'Yes') { Unregister-RcsJobTask $Job; return }
         }
         $cred = $null
-        $acct = [string]$script:Settings.TaskAccount
-        if ($acct -and $acct -ne 'SYSTEM' -and $Job.Enabled) {
-            $in = Show-RcsInput @{ Prompt = "Password for $acct. Windows Task Scheduler stores it; RoboCopy Studio Pro does not."; Label3 = 'Password' }
-            if (-not $in -or -not $in.Value3) { Show-RcsMessage 'No password entered, so the schedule was not created.' | Out-Null; return }
-            $cred = New-Object System.Management.Automation.PSCredential($acct, (ConvertTo-SecureString $in.Value3 -AsPlainText -Force))
+        $acct = ([string]$script:Settings.TaskAccount).Trim()
+        $logon = Get-RcsTaskLogon
+        if ($logon -eq 'Password' -and $Job.Enabled) {
+            if ($script:RcsTaskCred -and $script:RcsTaskCred.UserName -ieq $acct) { $cred = $script:RcsTaskCred }
+            else {
+                $in = Show-RcsInput @{ Prompt = "Password for $acct, so this schedule can run even when it's signed out. Windows Task Scheduler stores it; RoboCopy Studio Pro does not.`n`nTo skip this, tick 'Only while that account is signed in' in Settings > Scheduled runs."; Label3 = 'Password' }
+                if (-not $in -or -not $in.Value3) { Show-RcsMessage 'No password entered, so the schedule was not created.' | Out-Null; return }
+                $cred = New-Object System.Management.Automation.PSCredential($acct, (ConvertTo-SecureString $in.Value3 -AsPlainText -Force))
+                if ($script:RcsTaskCredKeep) { $script:RcsTaskCred = $cred }
+            }
         }
-        if (-not $acct -or $acct -eq 'SYSTEM') {
+        if ($logon -eq 'SYSTEM') {
             # A SYSTEM task runs this script, its data and hook scripts with full rights: they must not be editable by ordinary users.
             $paths = @((Get-RcsScriptPath), $script:DataDir, $script:JobsFile) + @($Job.PreScript, $Job.PostScript | Where-Object { $_ })
             $open = @($paths | Where-Object { Test-RcsWritableByNonAdmins ([Environment]::ExpandEnvironmentVariables($_)) })
@@ -3857,9 +4128,22 @@ function Sync-RcsSchedule($Job) {
             }
         }
         [void](Register-RcsJobTask $Job $cred)
+        $made = @(Get-ScheduledTask -TaskPath $script:RcsTaskPath -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like "RoboCopy Studio Pro - $($Job.Id) - *" })
+        if (-not $made.Count) { Show-RcsMessage "The job was saved, but Windows didn't keep its schedule. Open Task Scheduler > RoboCopy Studio Pro to check, or save the job again." 'Schedule' 'OK' 'Warning' | Out-Null }
     } catch {
         Show-RcsMessage "The job was saved, but the schedule couldn't be created:`n`n$($_.Exception.Message)" 'Schedule' 'OK' 'Warning' | Out-Null
     }
+}
+
+# After the run-as account changes, existing schedules still use the old one until they're created again.
+function Update-RcsAllSchedulesUi($Except = $null) {
+    $jobs = @($script:Jobs | Where-Object { $_.ScheduleType -ne 'Manual' -and $_.Enabled -and (-not $Except -or [int]$_.Id -ne [int]$Except.Id) })
+    if (-not $jobs.Count) { return }
+    $ans = Show-RcsMessage "$($jobs.Count) other scheduled job(s) still run as the previous account. Re-create their schedules now to run as $(Get-RcsTaskAccountText)?" 'Scheduled runs' 'YesNo' 'Question'
+    if ($ans -ne 'Yes') { return }
+    $script:RcsTaskCredKeep = $true
+    try { foreach ($j in $jobs) { Sync-RcsSchedule $j } } finally { $script:RcsTaskCredKeep = $false; $script:RcsTaskCred = $null }
+    Update-RcsTaskCache; Update-RcsJobsGrid -Full
 }
 
 function Remove-RcsJobsUi($Jobs) {
@@ -3896,9 +4180,14 @@ function Switch-RcsEnabledUi($Jobs) {
     Save-RcsJobsUi; Update-RcsJobsGrid -Full
 }
 
-function Open-RcsLog([string]$Path) {
-    if ($Path -and (Test-Path -LiteralPath $Path)) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $Path + '"') }
-    else { Show-RcsMessage 'No log file yet for this job.' | Out-Null }
+function Open-RcsLog([string]$Path, $Entry = $null) {
+    if ($Path -and (Test-Path -LiteralPath $Path)) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $Path + '"'); return }
+    if ($Entry -and $Entry.Meaning) {
+        $tip = $(if ([string]$Entry.RunBy -match 'SYSTEM$' -and [string]$Entry.Meaning -match 'reachable') { "`n`nThis run was made as Local System, which reaches shares as the computer account. To use your own access, set Settings > Scheduled runs to your account (or use 'Run as' in the job's Set Schedule dialog)." } else { '' })
+        Show-RcsMessage ("This run stopped before Robocopy started, so there's no log file.`n`n$($Entry.Meaning)`n`nRun by: $($Entry.RunBy)" + $tip) 'Run details' | Out-Null
+        return
+    }
+    Show-RcsMessage 'No log file yet for this job.' | Out-Null
 }
 #endregion
 
@@ -3945,7 +4234,7 @@ function Show-RcsProgress($Run) {
         if ($r.Paused) { [void](Resume-RcsRun $r) } else { [void](Suspend-RcsRun $r) }
     })
     $w.FindName('BtnOpenLog').Add_Click({ $r = ([System.Windows.Window]::GetWindow($this)).Tag; Open-RcsLog $r.LogPath })
-    $w.FindName('BtnSkipEst').Add_Click({ $r = ([System.Windows.Window]::GetWindow($this)).Tag; $r.SkipEstimate = $true; $this.IsEnabled = $false })
+    $w.FindName('BtnSkipEst').Add_Click({ $r = ([System.Windows.Window]::GetWindow($this)).Tag; $r.SkipEstimate = $true; if ($r.External) { Send-RcsLiveControl $r 'skip' }; $this.IsEnabled = $false })
     $w.Add_Closed({ $r = $this.Tag; $script:ProgressWindows.Remove($r.RunId) })
     $script:ProgressWindows[$Run.RunId] = $w
     Update-RcsProgressWindow $w
@@ -4090,10 +4379,13 @@ function Show-RcsReview($Run, $Job) {
 
 #region ===== Timer: drain output, finish runs =====
 function Invoke-RcsTick {
+    $script:RcsTickN = [int]$script:RcsTickN + 1
+    if ($script:RcsTickN % 2 -eq 0) { try { if (Sync-RcsExternalRuns) { Update-RcsJobsGrid; Update-RcsNextRunTexts } } catch {} }
+    if ($script:RcsTickN % 60 -eq 0) { try { Update-RcsNextRunTexts } catch {} }
     foreach ($jobId in @($script:Runs.Keys)) {
         $run = $script:Runs[$jobId]
         if ($run.Finalized) { continue }
-        try { Update-RcsRunRate $run } catch {}
+        if (-not $run.External) { try { Update-RcsRunRate $run } catch {} }
         Add-RcsRunLinesToUi $run
         $w = $script:ProgressWindows[$run.RunId]
         if ($w) { Update-RcsProgressWindow $w }
@@ -4178,8 +4470,13 @@ function Update-RcsSettingsUi {
     $M.CmbSecretScope.SelectedIndex = $(if ($s.SecretScope -eq 'LocalMachine') { 1 } else { 0 })
     $M.ChkDestGuard.IsChecked = [bool]$s.SameDestinationGuard
     $M.TxtBackupDays.Text = [string]$s.AutoBackupDays; $M.TxtBackupFolder.Text = $s.BackupFolder
+    $me = Get-RcsMyAccount
+    $M.RbTaskMe.Content = "My account ($me) — uses my access to shares"
     if ([string]::IsNullOrWhiteSpace($s.TaskAccount) -or $s.TaskAccount -eq 'SYSTEM') { $M.RbTaskSystem.IsChecked = $true; $M.TxtTaskAccount.Text = '' }
+    elseif ($s.TaskAccount -ieq $me) { $M.RbTaskMe.IsChecked = $true; $M.TxtTaskAccount.Text = '' }
     else { $M.RbTaskUser.IsChecked = $true; $M.TxtTaskAccount.Text = $s.TaskAccount }
+    $M.ChkTaskSignedIn.IsChecked = [bool]$s.TaskOnlySignedIn
+    $M.ChkTaskSignedIn.IsEnabled = -not [bool]$M.RbTaskSystem.IsChecked
     $M.LstSmtp.ItemsSource = @($s.SmtpServers | ForEach-Object { [pscustomobject]@{ S = $_; Display = "$($_.Name)   ·   $($_.Host):$($_.Port)" + $(if ($_.IsDefault) { '   (default)' } else { '' }) } })
     $M.LstCreds.ItemsSource = @($s.Credentials | ForEach-Object { [pscustomobject]@{ C = $_; Display = "$($_.Name)   ·   $($_.User)" } })
     try {
@@ -4205,8 +4502,11 @@ function Save-RcsSettingsUi {
     $s.SecretScope = $newScope
     $s.SameDestinationGuard = [bool]$M.ChkDestGuard.IsChecked
     $s.AutoBackupDays = [Math]::Max(0, (ConvertTo-RcsInt $M.TxtBackupDays.Text 0)); $s.BackupFolder = $M.TxtBackupFolder.Text.Trim()
-    $s.TaskAccount = $(if ($M.RbTaskUser.IsChecked -and $M.TxtTaskAccount.Text.Trim()) { $M.TxtTaskAccount.Text.Trim() } else { 'SYSTEM' })
+    $oldTask = "$($s.TaskAccount)|$($s.TaskOnlySignedIn)"
+    $s.TaskAccount = $(if ($M.RbTaskMe.IsChecked) { Get-RcsMyAccount } elseif ($M.RbTaskUser.IsChecked -and $M.TxtTaskAccount.Text.Trim()) { $M.TxtTaskAccount.Text.Trim() } else { 'SYSTEM' })
+    $s.TaskOnlySignedIn = [bool]$M.ChkTaskSignedIn.IsChecked
     Save-RcsSettings
+    if ($oldTask -ne "$($s.TaskAccount)|$($s.TaskOnlySignedIn)") { Update-RcsAllSchedulesUi }
     Update-RcsJobsFooter
 }
 
@@ -4251,7 +4551,7 @@ function Show-RcsMainWindow {
              'BtnNewJob','BtnNewJob2','BtnStart','BtnStop','BtnPause','BtnSimulate','BtnProgress','BtnEdit','TxtSearch','TxtSlots','TxtJobsFooter','GridJobs','EmptyJobs',
              'MnuNew','MnuStart','MnuStop','MnuPause','MnuProgress','MnuSimulate','MnuEdit','MnuDuplicate','MnuToggle','MnuScript','MnuCopyCmd','MnuExport','MnuImport','MnuExportJobs','MnuImportJobs','BtnImportJobs','BtnExportJobs','BtnImportJobs2','MnuReplace','MnuRefresh','MnuDelete',
              'TxtHistSearch','CmbHistRange','CmbHistResult','BtnHistPurge','BtnHistHtml','BtnHistCsv','GridHistory','MnuHistLog','MnuHistCmd','MnuHistRefresh',
-             'RbTaskSystem','RbTaskUser','TxtTaskAccount','TxtTaskStatus','BtnTasksOff','BtnTasksOn','TxtMaxConc','TxtDefThreads','TxtDefRetries','TxtDefWait','TxtDefIpg',
+             'RbTaskSystem','RbTaskUser','RbTaskMe','ChkTaskSignedIn','TxtTaskAccount','TxtTaskStatus','BtnTasksOff','BtnTasksOn','TxtMaxConc','TxtDefThreads','TxtDefRetries','TxtDefWait','TxtDefIpg',
              'BtnLogFolder','TxtLogFolder','TxtHistDays','CmbSecretScope','ChkDestGuard','BtnSaveSettings','TxtBackupDays','BtnBackupFolder','TxtBackupFolder','BtnBackupNow','BtnRestore','TxtAbout',
              'BtnSmtpAdd','LstSmtp','BtnSmtpEdit','BtnSmtpDefault','BtnSmtpRemove','SmtpForm','TxtSmtpFormTitle','TxtSmtpName','TxtSmtpHost','TxtSmtpPort','CmbSmtpSec','CmbSmtpAuth',
              'TxtSmtpUser','PwdSmtp','TxtSmtpFrom','TxtSmtpTo','TxtSmtpTest','BtnSmtpTest','BtnSmtpCancel','BtnSmtpSave','BtnCredAdd','LstCreds','BtnCredRemove'
@@ -4362,9 +4662,9 @@ function Show-RcsMainWindow {
     # ---- history ----
     $hr = { Invoke-RcsUi { Update-RcsHistoryUi } }
     $M.TxtHistSearch.Add_TextChanged($hr); $M.CmbHistRange.Add_SelectionChanged($hr); $M.CmbHistResult.Add_SelectionChanged($hr); $M.MnuHistRefresh.Add_Click($hr)
-    $M.MnuHistLog.Add_Click({ $s = $script:M.GridHistory.SelectedItem; if ($s) { Open-RcsLog $s.H.Log } })
+    $M.MnuHistLog.Add_Click({ $s = $script:M.GridHistory.SelectedItem; if ($s) { Open-RcsLog $s.H.Log $s.H } })
     $M.MnuHistCmd.Add_Click({ $s = $script:M.GridHistory.SelectedItem; if ($s) { Set-RcsClipboard $s.H.Command } })
-    $M.GridHistory.Add_MouseDoubleClick({ $s = $script:M.GridHistory.SelectedItem; if ($s) { Open-RcsLog $s.H.Log } })
+    $M.GridHistory.Add_MouseDoubleClick({ $s = $script:M.GridHistory.SelectedItem; if ($s) { Open-RcsLog $s.H.Log $s.H } })
     $M.BtnHistCsv.Add_Click({ Invoke-RcsUi {
         $p = Select-RcsSaveFile 'CSV (*.csv)|*.csv' 'robocopy-history.csv'
         if ($p) { @($script:M.GridHistory.ItemsSource | ForEach-Object { $_.H }) | Export-Csv -LiteralPath $p -NoTypeInformation -Encoding UTF8 } } })
@@ -4376,6 +4676,7 @@ function Show-RcsMainWindow {
             Invoke-RcsWithDataLock { Write-RcsJsonFile $script:HistoryFile @() }; Update-RcsHistoryUi } } })
 
     # ---- settings ----
+    foreach ($rb in 'RbTaskMe','RbTaskUser','RbTaskSystem') { $M[$rb].Add_Checked({ $script:M.ChkTaskSignedIn.IsEnabled = -not [bool]$script:M.RbTaskSystem.IsChecked }) }
     $M.BtnSaveSettings.Add_Click({ Invoke-RcsUi { Save-RcsSettingsUi; Show-RcsMessage 'Settings saved.' | Out-Null } })
     $M.BtnLogFolder.Add_Click({ $p = Select-RcsFolder $script:M.TxtLogFolder.Text 'Default log folder'; if ($p) { $script:M.TxtLogFolder.Text = $p } })
     $M.BtnBackupFolder.Add_Click({ $p = Select-RcsFolder $script:M.TxtBackupFolder.Text 'Backup folder'; if ($p) { $script:M.TxtBackupFolder.Text = $p } })
