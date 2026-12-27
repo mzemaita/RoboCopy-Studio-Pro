@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.4.5-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.4.6-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -29,7 +29,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 | **Complete job editor** | Copy mode, comparison, NTFS permissions, threads, filters, logging, retries and throttling on one screen, with the Robocopy switch shown for each option. |
 | **Live validation** | Detects conflicting or risky settings as you work, offers one-click fixes, and displays the exact `robocopy` command. |
 | **Preview (dry run)** | Preview any job to see, in plain words, what Start would do: new files, updates, conflicts, deletes and files already the same. Nothing changes. |
-| **Protected deletes** | Mirror and Move jobs always show the delete list and require typed confirmation before they run. |
+| **Protected deletes** | Mirror and Move jobs show the delete list before they first delete anything. Approve it once and Start runs straight through after that; it asks again if the job's folders or options change or a run would delete far more. |
 | **Concurrent jobs** | Run several jobs at once with pause, resume and stop. Progress shows the percentage, files and data copied of the total, live speed, and time left. |
 | **Scheduling and alerts** | Schedule jobs with Windows Task Scheduler as your own account, a service account or Local System, watch scheduled runs live from the app, and send email notifications through your SMTP server. |
 | **Network credentials** | Save accounts for `\\server\share` paths; passwords are encrypted by Windows (DPAPI). |
@@ -43,7 +43,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 </tr>
 <tr>
 <td align="center"><sub>Preview says in plain words what Start will do</sub></td>
-<td align="center"><sub>Delete review before a Mirror or Move job runs</sub></td>
+<td align="center"><sub>Delete review, approved once per job</sub></td>
 </tr>
 <tr>
 <td colspan="2"><img src="screenshots/progress.png" alt="Live progress window for a running job"></td>
@@ -81,7 +81,7 @@ The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)
 
 ## Versioning
 
-The current release is **1.4.5** (December 27, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.4.6** (December 27, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
 To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 

@@ -69,7 +69,7 @@ if (-not $LibraryOnly -and $RunJob -le 0 -and -not $env:RCS_LAUNCHER) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.4.5'
+$script:AppVersion     = '1.4.6'
 $script:AppReleaseDate = '2026-12-27'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
@@ -303,6 +303,7 @@ function New-RcsJob {
         AlwaysSimulate = $false   # 'Simulate job': every run is a dry run (/L)
         KeepLog = $true           # 'Log job progress': keep the log file after the run
         LastRun = ''; LastResult = ''; LastExit = $null; LastLog = ''
+        DeleteApproval = $null    # set when a Mirror/Move delete review was approved with 'Don't ask again' (see Test-RcsDeleteApproved)
     }
 }
 
@@ -328,6 +329,42 @@ function Get-RcsNextJobId($Jobs) {
 }
 
 function Copy-RcsJob($Job) { return ($Job | ConvertTo-Json -Depth 8 | ConvertFrom-Json) }
+
+# What a delete approval is tied to: everything that decides what a run copies or deletes. Name, notes, schedule,
+# email, enabled state and run results don't count, so renaming a job or changing its schedule keeps the approval.
+function Get-RcsJobFingerprint($Job) {
+    $skip = '^(Id|Name|Description|Enabled|LastRun|LastResult|LastExit|LastLog|DeleteApproval|Schedule.*|Email.*)$'
+    $o = [ordered]@{}
+    foreach ($p in @($Job.PSObject.Properties | Sort-Object Name)) {
+        if ($p.Name -match $skip) { continue }
+        $v = $p.Value
+        # A saved list of one comes back from JSON as a single object, and an empty list as nothing: treat them the same.
+        if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) { $v = @($v) }
+        elseif ($v -is [System.Management.Automation.PSCustomObject]) { $v = @($v) }
+        if ($v -is [array] -and $v.Count -eq 0) { $v = $null }
+        if ($v -is [array]) {   # list items (filters): same fields in any order give the same result
+            $v = @($v | ForEach-Object {
+                if ($_ -is [System.Management.Automation.PSCustomObject]) { $it = [ordered]@{}; foreach ($q in @($_.PSObject.Properties | Sort-Object Name)) { $it[$q.Name] = $q.Value }; [pscustomobject]$it } else { $_ } })
+        }
+        $o[$p.Name] = $v
+    }
+    $json = [pscustomobject]$o | ConvertTo-Json -Depth 8 -Compress
+    $sha = [Security.Cryptography.SHA256]::Create()
+    return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($json))[0..11] | ForEach-Object { $_.ToString('x2') }))
+}
+
+# Start may skip the delete review when: a Mirror would delete nothing, or the job was approved with these same
+# settings and this run deletes at most 100 more items than were approved (or 10% more, for big approvals).
+# Callers must only pass a count they actually know (the preview's summary was read).
+function Test-RcsDeleteApproved($Job, [long]$Deletes) {
+    if ($Job.Mode -eq 'Mirror' -and $Deletes -le 0) { return $true }
+    $a = $Job.PSObject.Properties['DeleteApproval']
+    if (-not $a -or -not $a.Value) { return $false }
+    $a = $a.Value
+    if ([string]$a.Fingerprint -ne (Get-RcsJobFingerprint $Job)) { return $false }
+    $limit = [math]::Max([long]$a.Count + 100, [long][math]::Ceiling([long]$a.Count * 1.1))
+    return ($Deletes -le $limit)
+}
 
 function Update-RcsJobResult([int]$JobId, [hashtable]$Values) {
     Invoke-RcsWithDataLock {
@@ -1717,7 +1754,7 @@ function Invoke-RcsAutoBackup {
 $script:RcsJobFileFormat = 'RoboCopyStudioPro.Jobs'
 $script:RcsJobFileVersion = 1
 # Fields that describe this computer's runs, not the job itself.
-$script:RcsJobRuntimeFields = @('LastRun', 'LastResult', 'LastExit', 'LastLog')
+$script:RcsJobRuntimeFields = @('LastRun', 'LastResult', 'LastExit', 'LastLog', 'DeleteApproval')
 
 function Export-RcsJobFile($Jobs, [string]$Path) {
     $list = foreach ($j in @($Jobs)) {
@@ -3179,6 +3216,7 @@ $script:RcsReviewXaml = @'
     <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,12,0,0">
       <StackPanel>
         <CheckBox x:Name="ChkAck" Content="I reviewed this list and have a verified backup."/>
+        <CheckBox x:Name="ChkRemember" IsChecked="True" Margin="0,4,12,0" Content="Don't ask again for this job: Start runs straight away unless far more would be deleted (changing the job's folders or options asks again)."/>
         <TextBlock x:Name="TxtTypeLabel" Style="{StaticResource Muted}" Margin="0,6,0,4"/>
         <DockPanel>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
@@ -4105,7 +4143,7 @@ function Get-RcsRowState($Job) {
                     $left = Get-RcsRunSecondsLeft $run
                     $st.Text = ('{0:0}%' -f [Math]::Floor($pct)) + $(if ($left -ge 0) { ' · ' + (Format-RcsDuration ([TimeSpan]::FromSeconds([Math]::Ceiling($left)))) + ' left' } else { '' })
                     $st.Value = $pct
-                } else { $st.Text = $(if ($run.Simulate) { 'Previewing' } else { 'Running' }) + " · $($run.Copied) files"; $st.Busy = $true }
+                } else { $st.Text = $(if ($run['CheckOnly']) { 'Checking' } elseif ($run.Simulate) { 'Previewing' } else { 'Running' }) + " · $($run.Copied) files"; $st.Busy = $true }
                 $st.Brush = 'AccentBrush'
             }
             'Paused'   { $st.Text = "Paused · $($run.Copied) files"; $st.Brush = 'WarnBrush' }
@@ -4250,12 +4288,16 @@ function Start-RcsJobsUi($Jobs, [bool]$Simulate) {
         if ($job.AlwaysSimulate) { $Simulate = $true }   # 'Simulate job' is ticked: never a real run
         $destructive = $job.Mode -in @('Mirror','Move')
         if ($destructive -and -not $Simulate) {
-            # Fresh dry run first; the review dialog decides whether the real run starts.
-            $run = Start-RcsBackgroundRun $job $true
+            # Fresh dry run first; the review dialog decides whether the real run starts. It always lists every item and
+            # prints robocopy's summary (whatever the job's log settings), so the delete count is known, never guessed.
+            $check = Copy-RcsJob $job
+            if ($check.LogLevel -eq 'Minimal') { $check.LogLevel = 'Standard' }
+            $check.ExtraSwitches = ([string]$check.ExtraSwitches -replace '(?i)(^|\s)/(NJS|NJH|NFL|NDL)(?=\s|$)', ' ').Trim()
+            $run = Start-RcsBackgroundRun $check $true
             $run.ThenReview = $true
             $run.JobSnapshot = ($job | ConvertTo-Json -Depth 8 -Compress)
+            $run.CheckOnly = $true   # shown as "Checking" in the list; no window (Show progress opens one)
             $script:Runs[[int]$job.Id] = $run
-            Show-RcsProgress $run
         } else {
             $run = Start-RcsBackgroundRun $job $Simulate
             $script:Runs[[int]$job.Id] = $run
@@ -4416,6 +4458,7 @@ function Copy-RcsJobUi($Job) {
     $c = Copy-RcsJob $Job
     $c.Id = Get-RcsNextJobId $script:Jobs
     $c.Name = "Copy of $($Job.Name)"; $c.Enabled = $false; $c.ScheduleType = 'Manual'
+    if ($c.PSObject.Properties['DeleteApproval']) { $c.DeleteApproval = $null }
     $c.LastRun = ''; $c.LastResult = ''; $c.LastExit = $null; $c.LastLog = ''
     [void]$script:Jobs.Add($c); Save-RcsJobsUi; Update-RcsJobsGrid -Full
 }
@@ -4642,9 +4685,14 @@ function Show-RcsReview($Run, $Job) {
     $w.FindName('TxtWillCopy').Text = '{0:N0}' -f $Run.Copied
     $w.FindName('TxtExit').Text = [string]$Run.ExitCode
     $w.FindName('GridItems').ItemsSource = $items
-    $needType = ($isMove -or $count -gt 0)
-    $w.FindName('TxtTypeLabel').Text = $(if ($needType) { "Type  $expected  to enable the run" } else { 'No deletions found. You can run the job.' })
-    if (-not $needType) { $w.FindName('TxtConfirm').Visibility = 'Collapsed'; $w.FindName('ChkAck').IsChecked = $true; $w.FindName('BtnGo').IsEnabled = $true }
+    # Typing the folder name is kept only for very large deletes; otherwise ticking the box is enough.
+    $needType = ($count -ge 1000)
+    $w.FindName('TxtTypeLabel').Text = $(if ($needType) { "That's a lot of deletes: type  $expected  to enable the run" } elseif ($count -gt 0) { 'Tick the box above to enable the run.' } else { 'No deletions found. You can run the job.' })
+    if (-not $needType) { $w.FindName('TxtConfirm').Visibility = 'Collapsed' }
+    $unknown = -not $Run['FooterFiles']   # robocopy's summary couldn't be read (e.g. a non-English Windows): don't assume zero
+    if ($unknown) { $w.FindName('TxtTypeLabel').Text = "Robocopy's summary couldn't be read, so the delete count may be incomplete. Check the list, then tick the box above." }
+    elseif ($count -le 0) { $w.FindName('ChkAck').IsChecked = $true; $w.FindName('BtnGo').IsEnabled = $true }
+    if ($needType) { $w.FindName('ChkRemember').IsChecked = $false }   # a very large delete isn't remembered unless asked
     $w.FindName('BtnGo').Content = $(if ($isMove) { 'Move files' } elseif ($count) { "Run mirror and delete $('{0:N0}' -f $count) items" } else { 'Run mirror' })
     $w.Tag = @{ Expected = $expected; NeedType = $needType }
     $check = {
@@ -4662,7 +4710,9 @@ function Show-RcsReview($Run, $Job) {
         $p = Select-RcsSaveFile 'CSV (*.csv)|*.csv' 'review-list.csv'
         if ($p) { $win.FindName('GridItems').ItemsSource | Export-Csv -LiteralPath $p -NoTypeInformation -Encoding UTF8 }
     })
-    return [bool]$w.ShowDialog()
+    $ok = [bool]$w.ShowDialog()
+    $script:RcsReviewRemember = ($ok -and [bool]$w.FindName('ChkRemember').IsChecked)
+    return $ok
 }
 #endregion
 
@@ -4698,14 +4748,33 @@ function Invoke-RcsTick {
                 $snap = ($run.JobSnapshot | ConvertFrom-Json); $now = $(if ($nowJson) { $nowJson | ConvertFrom-Json } else { $null })
                 foreach ($o in @($snap, $now)) { if ($o) { foreach ($p in 'LastRun','LastResult','LastExit','LastLog') { $o.$p = $null } } }
                 $same = $now -and (($snap | ConvertTo-Json -Depth 8 -Compress) -eq ($now | ConvertTo-Json -Depth 8 -Compress))
+                $go = $false
                 if (-not $same) { Show-RcsToast 'The job changed while its preview was running, so it was not started. Start it again.' 'Warn' }
-                elseif (Show-RcsReview $run $job) {
+                else {
+                    # Start runs straight through when nothing would be deleted, or the job was approved earlier and
+                    # this preview isn't far worse; otherwise the review asks once (and can remember the answer).
+                    $del = $(if ($job.Mode -eq 'Move') { [long]$run.Copied } else { [long]$run.Extras })
+                    $ff = $run['FooterFiles']
+                    $countKnown = [bool]$ff                                              # summary read: the count is real
+                    $emptySource = $ff -and [long]$ff.Total -eq 0 -and $job.Mode -eq 'Mirror' -and $del -gt 0   # e.g. a drive that isn't there
+                    $go = $countKnown -and -not $emptySource -and (Test-RcsDeleteApproved $job $del)
+                    if ($go -and $del -gt 0) { Show-RcsToast "'$($job.Name)' was approved earlier: running it and $(if ($job.Mode -eq 'Move') { "moving $('{0:N0}' -f $del) files" } else { "deleting $('{0:N0}' -f $del) items from the destination" })." 'Warn' }
+                    if (-not $go) {
+                        $go = Show-RcsReview $run $job
+                        if ($go -and $script:RcsReviewRemember) {
+                            $job | Add-Member -NotePropertyName DeleteApproval -NotePropertyValue ([pscustomobject]@{ Fingerprint = (Get-RcsJobFingerprint $job); Count = $del; At = (Get-Date).ToString('s') }) -Force
+                            Save-RcsJobsUi
+                        }
+                    }
+                }
+                if ($same -and $go) {
+                    $hadWindow = [bool]$w
                     if ($w) { $w.Close() }
                     $ff = $run['FooterFiles']; $fb = $run['FooterBytes']
                     $known = $(if ($ff -and $fb) { @{ Files = [long]$ff.Copied; Bytes = [long]$fb.Copied } } else { $null })
                     $real = Start-RcsBackgroundRun $job $false $known
                     $script:Runs[[int]$job.Id] = $real
-                    Show-RcsProgress $real
+                    if ($hadWindow) { Show-RcsProgress $real }   # like any Start: progress shows in the list unless a window was open
                 }
             } elseif ($run.ThenReview) {
                 Show-RcsToast "The preview for '$($run.JobName)' didn't finish ($($run.Meaning)), so the job was not started." 'Warn'
