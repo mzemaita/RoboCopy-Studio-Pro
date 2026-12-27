@@ -69,8 +69,8 @@ if (-not $LibraryOnly -and $RunJob -le 0 -and -not $env:RCS_LAUNCHER) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.4.4'
-$script:AppReleaseDate = '2026-12-24'
+$script:AppVersion     = '1.4.5'
+$script:AppReleaseDate = '2026-12-27'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
 
@@ -458,7 +458,7 @@ $script:RcsBlockedSwitches = @{
     '/PURGE' = 'Use Copy mode "Mirror" instead, so the delete review applies.'
     '/MOV' = 'Use Copy mode "Move" instead.'
     '/MOVE' = 'Use Copy mode "Move" instead.'
-    '/L' = 'Use the Simulate button for a dry run.'
+    '/L' = 'Use the Preview button for a dry run.'
     '/MT' = 'Set threads with the Threads control.'
     '/XF' = 'Add file filters on the Filters tab.'
     '/XD' = 'Add folder filters on the Filters tab.'
@@ -629,7 +629,7 @@ function Get-RcsIssues($Job, [switch]$ForRun) {
     $bad = @(Test-RcsExtraSwitches $Job.ExtraSwitches)
     if ($bad.Count) { [void]$I.Add((New-RcsIssue 'Error' 'Extra switches rejected' ($bad -join "`n"))) }
 
-    if ($Job.Mode -eq 'Mirror') { [void]$I.Add((New-RcsIssue 'Warning' 'Deletes files in the destination' 'Anything not in the source is removed. Simulate first; you''ll confirm the delete list before it runs.')) }
+    if ($Job.Mode -eq 'Mirror') { [void]$I.Add((New-RcsIssue 'Warning' 'Deletes files in the destination' 'Anything not in the source is removed. Preview first; you''ll confirm the delete list before it runs.')) }
     if ($Job.Mode -eq 'Move')   { [void]$I.Add((New-RcsIssue 'Warning' 'Deletes files from the source' 'Each file is removed after it copies. There is no undo.')) }
     if ($Job.Ntfs -eq 'All' -or $Job.Restartable) { [void]$I.Add((New-RcsIssue 'Warning' 'Needs backup rights' 'Owner, auditing and backup mode need Backup Operators (or admin) rights on both ends. Running elevated alone isn''t proof of access.')) }
     if ($Job.Vss -and $src -notmatch '^\\\\') {
@@ -640,7 +640,7 @@ function Get-RcsIssues($Job, [switch]$ForRun) {
     if (@($Job.Filters | Where-Object { $_.Type -eq 'Folder' -and $_.Rule -eq 'Include' }).Count) { [void]$I.Add((New-RcsIssue 'Warning' 'Folder include rules are ignored' 'Robocopy can only exclude folders. Point the source at the folder you want instead.')) }
     if ([int]$Job.Retries -gt 10 -or [int]$Job.WaitSec -gt 60) { [void]$I.Add((New-RcsIssue 'Warning' 'Long retry settings' 'A locked file could hold up the job for a long time. 3 retries and 5 seconds is typical.' 'Use 3 / 5 s' { param($j) $j.Retries = 3; $j.WaitSec = 5 })) }
     if ($Job.EmailEnabled -and -not @($script:Settings.SmtpServers).Count) { [void]$I.Add((New-RcsIssue 'Warning' 'No email server set up' 'Add one in Settings, or no email will be sent.')) }
-    if ($Job.Monitor) { [void]$I.Add((New-RcsIssue 'Info' 'Real-time sync keeps running' 'The job won''t finish on its own; stop it when you''re done. It''s skipped during simulation.')) }
+    if ($Job.Monitor) { [void]$I.Add((New-RcsIssue 'Info' 'Real-time sync keeps running' 'The job won''t finish on its own; stop it when you''re done. It''s skipped in a preview.')) }
     if ($Job.Mode -eq 'All') { [void]$I.Add((New-RcsIssue 'Info' 'Everything is recopied' 'Unchanged files are copied again, so every run takes as long as the first.')) }
     if ($Job.Verify -and $Job.Mode -eq 'Move') { [void]$I.Add((New-RcsIssue 'Info' 'Move: only existence and size are checked' 'The source file is gone after a move, so checksums can''t be compared.')) }
     elseif ($Job.Verify) { [void]$I.Add((New-RcsIssue 'Info' 'Checksums add time' 'Each copied file is read again on both sides.')) }
@@ -836,6 +836,8 @@ function New-RcsRun($Job, [bool]$Simulate) {
     $run.StopRequested = $false
     $run.ExitCode = $null
     $run.Copied = 0; $run.Extras = 0; $run.Failed = 0; $run.Retries = 0; $run.Bytes = [long]0; $run.NewDirs = 0
+    $run.NewFiles = 0; $run.Updated = 0; $run.OlderFiles = 0; $run.SameFiles = 0   # what a preview found, by kind
+    $run.Mode = [string]$Job.Mode
     $run.ExtraItems = New-Object System.Collections.ArrayList
     $run.CopiedFiles = New-Object System.Collections.ArrayList
     $run.Errors = New-Object System.Collections.ArrayList
@@ -861,6 +863,12 @@ function Write-RcsRunLine($Run, [string]$Line) {
 $script:RcsCopyClasses = 'New File|Newer|Older|Changed|Tweaked|Modified|Same'
 function Read-RcsOutputLine($Run, [string]$Line, [string]$SrcRoot, [string]$DstRoot) {
     if ($Line -match ('^\s*(?<cls>' + $script:RcsCopyClasses + ')\s+(?<size>\d+)\s+(?<path>\S.*?)\s*$')) {
+        switch ($Matches.cls) {
+            'New File' { $Run.NewFiles++ }
+            'Older'    { $Run.OlderFiles++ }   # the destination's copy is newer; robocopy still overwrites it
+            'Same'     { $Run.SameFiles++ }
+            default    { $Run.Updated++ }
+        }
         if ($Matches.cls -ne 'Same') {
             $Run.Copied++
             $Run.Bytes += [long]$Matches.size
@@ -1904,7 +1912,7 @@ $script:RcsStylesXaml = @'
           <ControlTemplate.Triggers>
             <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource HoverBrush}"/></Trigger>
             <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource PressedBrush}"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/><Setter TargetName="b" Property="BorderThickness" Value="2"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -1939,6 +1947,28 @@ $script:RcsStylesXaml = @'
   <Style x:Key="Danger" TargetType="{x:Type Button}" BasedOn="{StaticResource {x:Type Button}}">
     <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
+  </Style>
+  <!-- toolbar button: a soft filled pill, so the commands read as buttons -->
+  <Style x:Key="Tool" TargetType="{x:Type Button}" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Background" Value="{DynamicResource SegBgBrush}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}"/>
+    <Setter Property="Padding" Value="9,0"/>
+    <Setter Property="Margin" Value="0,0,5,0"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="{x:Type Button}">
+          <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource PressedBrush}"/><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource InputLineBrush}"/></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource SelectBrush}"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
   </Style>
   <Style x:Key="Ghost" TargetType="{x:Type Button}" BasedOn="{StaticResource {x:Type Button}}">
     <Setter Property="Background" Value="Transparent"/>
@@ -2196,6 +2226,7 @@ $script:RcsMainXaml = @'
         Title="RoboCopy Studio Pro" Width="1240" Height="760" MinWidth="980" MinHeight="600"
         WindowStartupLocation="CenterScreen" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13"
         Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Grid>
   <DockPanel>
     <!-- header -->
     <Border DockPanel.Dock="Top" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Height="48">
@@ -2243,18 +2274,30 @@ $script:RcsMainXaml = @'
         <Border DockPanel.Dock="Top" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="16,10">
           <DockPanel LastChildFill="False">
             <Button x:Name="BtnNewJob" Style="{StaticResource Primary}" Content="+  New job" Margin="0,0,10,0"/>
-            <Button x:Name="BtnStart" Style="{StaticResource Ghost}" Content="▶  Start" ToolTip="Start the selected jobs (Enter)"/>
-            <Button x:Name="BtnStop" Style="{StaticResource Ghost}" Content="■  Stop"/>
-            <Button x:Name="BtnPause" Style="{StaticResource Ghost}" Content="❚❚  Pause / resume"/>
-            <Button x:Name="BtnSimulate" Style="{StaticResource Ghost}" Content="Simulate" ToolTip="Dry run: shows what would happen, changes nothing"/>
-            <Button x:Name="BtnProgress" Style="{StaticResource Ghost}" Content="Show progress"/>
-            <Button x:Name="BtnEdit" Style="{StaticResource Ghost}" Content="Edit"/>
-            <Button x:Name="BtnToggle" Style="{StaticResource Ghost}" Content="Enable / disable" ToolTip="Turn the selected jobs on or off. A disabled job doesn't run on its schedule or from Start."/>
-            <Border Width="1" Height="20" Background="{DynamicResource LineBrush}" Margin="8,0"/>
-            <Button x:Name="BtnImportJobs" Style="{StaticResource Ghost}" Content="Import…" ToolTip="Add jobs from a .rcsjob file exported on this or another computer"/>
-            <Button x:Name="BtnExportJobs" Style="{StaticResource Ghost}" Content="Export…" ToolTip="Save the selected jobs (or all jobs) to a .rcsjob file to use on another computer"/>
-            <TextBox x:Name="TxtSearch" DockPanel.Dock="Right" Width="220" ToolTip="Search jobs and paths"/>
-            <Border DockPanel.Dock="Right" Background="{DynamicResource SegBgBrush}" CornerRadius="6" Padding="10,0" Margin="0,0,10,0" Height="30">
+            <Button x:Name="BtnStart" Style="{StaticResource Tool}" Content="▶  Start" ToolTip="Start the selected jobs (Enter)"/>
+            <Button x:Name="BtnStop" Style="{StaticResource Tool}" Content="■  Stop"/>
+            <Button x:Name="BtnPause" Style="{StaticResource Tool}" Content="❚❚  Pause / resume"/>
+            <Button x:Name="BtnSimulate" Style="{StaticResource Tool}" Content="Preview" ToolTip="Preview (dry run): shows what would be copied and deleted, changes nothing"/>
+            <Button x:Name="BtnProgress" Style="{StaticResource Tool}" Content="Show progress"/>
+            <Button x:Name="BtnEdit" Style="{StaticResource Tool}" Content="Edit"/>
+            <Button x:Name="BtnToggle" Style="{StaticResource Tool}" Content="Enable / disable" ToolTip="Turn the selected jobs on or off. A disabled job doesn't run on its schedule or from Start."/>
+            <Border Width="1" Height="20" Background="{DynamicResource LineBrush}" Margin="4,0,10,0"/>
+            <Button x:Name="BtnImportJobs" Style="{StaticResource Tool}" Content="Import…" ToolTip="Add jobs from a .rcsjob file exported on this or another computer"/>
+            <Button x:Name="BtnExportJobs" Style="{StaticResource Tool}" Content="Export…" ToolTip="Save the selected jobs (or all jobs) to a .rcsjob file to use on another computer"/>
+            <Grid DockPanel.Dock="Right" Width="190">
+              <TextBox x:Name="TxtSearch" ToolTip="Search jobs and paths"/>
+              <TextBlock Text="Search jobs…" Margin="10,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource MutedBrush}">
+                <TextBlock.Style>
+                  <Style TargetType="{x:Type TextBlock}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Text, ElementName=TxtSearch}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Grid>
+            <Border DockPanel.Dock="Right" Background="{DynamicResource SegBgBrush}" CornerRadius="6" Padding="9,0" Margin="0,0,8,0" Height="30">
               <TextBlock x:Name="TxtSlots" VerticalAlignment="Center" FontSize="12.5"/>
             </Border>
           </DockPanel>
@@ -2276,7 +2319,7 @@ $script:RcsMainXaml = @'
                   </Border>
                 </DataTemplate></DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
-              <DataGridTemplateColumn Header="Job" Width="2*">
+              <DataGridTemplateColumn Header="Job" Width="2.3*">
                 <DataGridTemplateColumn.CellTemplate><DataTemplate>
                   <StackPanel VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal">
@@ -2287,7 +2330,7 @@ $script:RcsMainXaml = @'
                   </StackPanel>
                 </DataTemplate></DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
-              <DataGridTemplateColumn Header="Source → Destination" Width="3*">
+              <DataGridTemplateColumn Header="Source → Destination" Width="2.9*">
                 <DataGridTemplateColumn.CellTemplate><DataTemplate>
                   <StackPanel VerticalAlignment="Center">
                     <TextBlock Text="{Binding Source}" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextTrimming="CharacterEllipsis"/>
@@ -2326,7 +2369,7 @@ $script:RcsMainXaml = @'
                 <MenuItem x:Name="MnuStop" Header="Stop"/>
                 <MenuItem x:Name="MnuPause" Header="Pause / resume"/>
                 <MenuItem x:Name="MnuProgress" Header="Show progress"/>
-                <MenuItem x:Name="MnuSimulate" Header="Run simulation (dry run)"/>
+                <MenuItem x:Name="MnuSimulate" Header="Preview (dry run)"/>
                 <Separator/>
                 <MenuItem x:Name="MnuEdit" Header="Edit job" InputGestureText="F2"/>
                 <MenuItem x:Name="MnuDuplicate" Header="Duplicate job" InputGestureText="Ctrl+D"/>
@@ -2360,7 +2403,19 @@ $script:RcsMainXaml = @'
       <DockPanel x:Name="PageHistory" Visibility="Collapsed">
         <Border DockPanel.Dock="Top" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="16,10">
           <DockPanel LastChildFill="False">
-            <TextBox x:Name="TxtHistSearch" Width="220" ToolTip="Search job name or path"/>
+            <Grid Width="220">
+              <TextBox x:Name="TxtHistSearch" ToolTip="Search job name or path"/>
+              <TextBlock Text="Search history…" Margin="10,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource MutedBrush}">
+                <TextBlock.Style>
+                  <Style TargetType="{x:Type TextBlock}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Text, ElementName=TxtHistSearch}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Grid>
             <ComboBox x:Name="CmbHistRange" Width="130" Margin="8,0,0,0" SelectedIndex="1">
               <ComboBoxItem Content="Last 24 hours"/><ComboBoxItem Content="Last 7 days"/><ComboBoxItem Content="Last 30 days"/><ComboBoxItem Content="All"/>
             </ComboBox>
@@ -2592,6 +2647,16 @@ $script:RcsMainXaml = @'
       </Grid>
     </Grid>
   </DockPanel>
+  <!-- notice bar: short messages that need no answer; fades on its own, click to close -->
+  <Border x:Name="ToastBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,24"
+          Padding="14,10" CornerRadius="8" MaxWidth="640" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1" Cursor="Hand">
+    <Border.Effect><DropShadowEffect BlurRadius="18" ShadowDepth="2" Opacity="0.28"/></Border.Effect>
+    <DockPanel>
+      <TextBlock x:Name="ToastGlyph" DockPanel.Dock="Left" FontWeight="Bold" FontSize="14" Margin="0,0,10,0" VerticalAlignment="Top"/>
+      <TextBlock x:Name="ToastText" TextWrapping="Wrap" VerticalAlignment="Center"/>
+    </DockPanel>
+  </Border>
+  </Grid>
 </Window>
 '@
 #endregion
@@ -2677,10 +2742,10 @@ $script:RcsEditorXaml = @'
         </DockPanel>
       </Border>
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-        <Button x:Name="BtnSimulate" Style="{StaticResource Outline}" Content="Simulate" Margin="0,0,6,0" ToolTip="Save, then do a dry run that changes nothing"/>
-        <Button x:Name="BtnSaveRun" Style="{StaticResource Outline}" Content="Save and run" Margin="0,0,6,0"/>
-        <Button x:Name="BtnSave" Style="{StaticResource Primary}" Content="Save" Width="90" Margin="0,0,6,0"/>
-        <Button x:Name="BtnCancel" Content="Cancel" Width="90" IsCancel="True"/>
+        <Button x:Name="BtnSimulate" Style="{StaticResource Outline}" Content="Preview" MinWidth="96" Margin="0,0,6,0" ToolTip="Save, then preview (dry run): shows what would happen, changes nothing"/>
+        <Button x:Name="BtnSaveRun" Style="{StaticResource Outline}" Content="Save and run" MinWidth="96" Margin="0,0,6,0"/>
+        <Button x:Name="BtnSave" Style="{StaticResource Primary}" Content="Save" MinWidth="96" Margin="0,0,6,0"/>
+        <Button x:Name="BtnCancel" Content="Cancel" MinWidth="96" IsCancel="True"/>
       </StackPanel>
       <Popup x:Name="PopDetails" PlacementTarget="{Binding ElementName=TglDetails}" Placement="Top" StaysOpen="True" AllowsTransparency="True"
              IsOpen="{Binding IsChecked, ElementName=TglDetails}" HorizontalOffset="-560" VerticalOffset="-6">
@@ -2861,7 +2926,7 @@ $script:RcsEditorXaml = @'
             </ComboBox>
             <TextBlock x:Name="TxtThreadHint" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
-          <CheckBox Grid.Row="1" Grid.ColumnSpan="2" x:Name="ChkSimOnly" Content="Simulate job (always a dry run: lists what would happen, changes nothing)" Margin="0,6,0,2"/>
+          <CheckBox Grid.Row="1" Grid.ColumnSpan="2" x:Name="ChkSimOnly" Content="Preview only (every run is a dry run: lists what would happen, changes nothing)" Margin="0,6,0,2"/>
           <TextBlock Grid.Row="2" Text="Job status" Style="{StaticResource FieldLabel}" Width="100" Margin="0,4,0,0"/>
           <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbStatus" Width="150" HorizontalAlignment="Left" Margin="0,4,0,0">
             <ComboBoxItem Content="Enabled"/><ComboBoxItem Content="Disabled"/>
@@ -3065,10 +3130,10 @@ $script:RcsProgressXaml = @'
           <Grid.ColumnDefinitions><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="1.5*"/><ColumnDefinition Width="2.2*"/><ColumnDefinition Width="1.3*"/><ColumnDefinition Width="0.7*"/><ColumnDefinition Width="0.7*"/><ColumnDefinition Width="0.7*"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Elapsed"/><TextBlock x:Name="TxtElapsed" FontSize="18" FontWeight="Bold"/></StackPanel>
           <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Time left"/><TextBlock x:Name="TxtLeft" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/></StackPanel>
-          <StackPanel Grid.Column="2" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
-          <StackPanel Grid.Column="3" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
+          <StackPanel Grid.Column="2" Margin="0,0,10,0"><TextBlock x:Name="LblCopied" Style="{StaticResource Muted}" Text="Files copied"/><TextBlock x:Name="TxtCopied" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource OkBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
+          <StackPanel Grid.Column="3" Margin="0,0,10,0"><TextBlock x:Name="LblBytes" Style="{StaticResource Muted}" Text="Data copied"/><TextBlock x:Name="TxtBytes" FontSize="18" FontWeight="Bold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/></StackPanel>
           <StackPanel Grid.Column="4" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Speed"/><TextBlock x:Name="TxtSpeed" FontSize="18" FontWeight="Bold" ToolTip="Current speed over the last 10 seconds, measured from what Robocopy is writing (including files still in progress)"/></StackPanel>
-          <StackPanel Grid.Column="5" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Extras"/><TextBlock x:Name="TxtExtras" FontSize="18" FontWeight="Bold"/></StackPanel>
+          <StackPanel Grid.Column="5" Margin="0,0,10,0"><TextBlock x:Name="LblExtras" Style="{StaticResource Muted}" Text="Extras" ToolTip="Items that are in the destination but not in the source"/><TextBlock x:Name="TxtExtras" FontSize="18" FontWeight="Bold"/></StackPanel>
           <StackPanel Grid.Column="6" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Retries"/><TextBlock x:Name="TxtRetries" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource WarnBrush}"/></StackPanel>
           <StackPanel Grid.Column="7" Margin="0,0,10,0"><TextBlock Style="{StaticResource Muted}" Text="Failed"/><TextBlock x:Name="TxtFailed" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource DangerBrush}"/></StackPanel>
         </Grid>
@@ -3109,7 +3174,7 @@ $script:RcsReviewXaml = @'
       <Border Style="{StaticResource Card}" Margin="0,0,8,0"><StackPanel><TextBlock Style="{StaticResource Muted}" Text="Will copy"/><TextBlock x:Name="TxtWillCopy" FontSize="20" FontWeight="Bold"/></StackPanel></Border>
       <Border Style="{StaticResource Card}" Margin="0,0,8,0"><StackPanel><TextBlock Style="{StaticResource Muted}" Text="Will delete"/><TextBlock x:Name="TxtWillDelete" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource DangerBrush}"/></StackPanel></Border>
       <Border Style="{StaticResource Card}" Margin="0,0,8,0"><StackPanel><TextBlock Style="{StaticResource Muted}" Text="Delete size"/><TextBlock x:Name="TxtDeleteSize" FontSize="20" FontWeight="Bold"/></StackPanel></Border>
-      <Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource Muted}" Text="Dry-run exit code"/><TextBlock x:Name="TxtExit" FontSize="20" FontWeight="Bold"/></StackPanel></Border>
+      <Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource Muted}" Text="Preview exit code"/><TextBlock x:Name="TxtExit" FontSize="20" FontWeight="Bold"/></StackPanel></Border>
     </UniformGrid>
     <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,12,0,0">
       <StackPanel>
@@ -3263,11 +3328,11 @@ function Get-RcsHiddenLaunch([switch]$ForRestart) {
 # Relaunch this same script elevated (UAC prompt), then close this copy. No launcher files needed.
 function Restart-RcsAsAdmin {
     if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) {
-        Show-RcsMessage 'Jobs are running. Stop them or let them finish before restarting as administrator.' | Out-Null; return
+        Show-RcsToast 'Jobs are running. Stop them or let them finish before restarting as administrator.' 'Warn'; return
     }
     $l = Get-RcsHiddenLaunch -ForRestart
     try { Start-Process -FilePath $l.File -ArgumentList $l.Args -Verb RunAs -WindowStyle Hidden | Out-Null }
-    catch { Show-RcsMessage 'Restart as administrator was cancelled.' | Out-Null; return }
+    catch { Show-RcsToast 'Restart as administrator was cancelled.'; return }
     $script:Main.Close()
 }
 
@@ -3384,7 +3449,7 @@ function Show-RcsAbout {
     $w.FindName('TxtApp').Text = (Get-RcsScriptPath)
     $w.FindName('TxtData').Text = $script:DataDir
     $w.FindName('BtnData').Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $script:DataDir + '"') })
-    $w.FindName('BtnShortcut').Add_Click({ Invoke-RcsUi { $p = New-RcsDesktopShortcut; Show-RcsMessage "Shortcut created:`n$p" 'Desktop shortcut' 'OK' 'Information' ([System.Windows.Window]::GetWindow($this)) | Out-Null } })
+    $w.FindName('BtnShortcut').Add_Click({ Invoke-RcsUi { $p = New-RcsDesktopShortcut; Show-RcsToast "Desktop shortcut created: $p" 'Ok' } })
     if (Test-RcsIsAdmin) { $w.FindName('BtnElevate').Visibility = 'Collapsed' }
     $w.FindName('BtnElevate').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close(); Restart-RcsAsAdmin })
     $w.FindName('BtnClose').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close() })
@@ -3404,6 +3469,36 @@ function Show-RcsMessage([string]$Text, [string]$Title = 'RoboCopy Studio Pro', 
     if (-not $Owner) { $Owner = $script:Main }
     try { return [System.Windows.MessageBox]::Show($Owner, $Text, $Title, $Buttons, $Icon) }
     catch { return [System.Windows.MessageBox]::Show($Text, $Title, $Buttons, $Icon) }
+}
+
+# Non-blocking notice at the bottom of the main window, for messages that need no answer.
+# Kind: Info, Ok or Warn. Falls back to a message box when the main window isn't there.
+function Show-RcsToast([string]$Text, [string]$Kind = 'Info', [double]$Seconds = 0) {
+    $M = $script:M
+    if (-not $M -or -not $M['ToastBar'] -or -not $script:Main) {
+        [void](Show-RcsMessage $Text 'RoboCopy Studio Pro' 'OK' $(if ($Kind -eq 'Warn') { 'Warning' } else { 'Information' })); return
+    }
+    if ($Seconds -le 0) { $Seconds = [math]::Min(10, [math]::Max(3.5, $Text.Length / 16)) }
+    $glyph, $key = switch ($Kind) { 'Ok' { '✓', 'OkBrush' } 'Warn' { '!', 'WarnBrush' } default { 'i', 'AccentBrush' } }
+    # A notice that's still showing isn't lost: the new one is added under it (last few kept); a warning keeps the warning look.
+    if ($M.ToastBar.Visibility -eq 'Visible' -and $script:RcsToastTimer -and $script:RcsToastTimer.IsEnabled -and $M.ToastText.Text -ne $Text) {
+        $old = @(([string]$M.ToastText.Text) -split "`n" | Select-Object -Last 3)
+        $Text = (@($old) + $Text) -join "`n"
+        if ($script:RcsToastKind -eq 'Warn' -and $Kind -ne 'Warn') { $Kind = 'Warn'; $glyph = '!'; $key = 'WarnBrush' }
+        $Seconds = [math]::Max($Seconds, 6)
+    }
+    $script:RcsToastKind = $Kind
+    $M.ToastText.Text = $Text
+    $M.ToastGlyph.Text = $glyph
+    $b = $script:Main.TryFindResource($key); if ($b) { $M.ToastGlyph.Foreground = $b }
+    $M.ToastBar.Visibility = 'Visible'
+    if (-not $script:RcsToastTimer) {
+        $script:RcsToastTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:RcsToastTimer.Add_Tick({ $script:RcsToastTimer.Stop(); $script:M.ToastBar.Visibility = 'Collapsed' })
+    }
+    $script:RcsToastTimer.Stop()
+    $script:RcsToastTimer.Interval = [TimeSpan]::FromSeconds($Seconds)
+    $script:RcsToastTimer.Start()
 }
 
 function Invoke-RcsUi([scriptblock]$Body) {
@@ -3434,7 +3529,7 @@ function Select-RcsOpenFile([string]$Filter) {
 }
 
 function Set-RcsClipboard([string]$Text) {
-    try { [System.Windows.Clipboard]::SetText($Text) } catch { Show-RcsMessage "Couldn't copy to the clipboard: $($_.Exception.Message)" | Out-Null }
+    try { [System.Windows.Clipboard]::SetText($Text) } catch { Show-RcsToast "Couldn't copy to the clipboard: $($_.Exception.Message)" 'Warn' }
 }
 
 function Format-RcsBytes([double]$B) {
@@ -3623,9 +3718,7 @@ function Show-RcsJobEditor($Job) {
             Show-RcsMessage ("Fix these first:`n`n- " + (($errs | ForEach-Object Title) -join "`n- ")) 'Can''t run yet' 'OK' 'Warning' $E.Win | Out-Null
             return
         }
-        if ($errs.Count -and $Action -eq 'Save') {
-            if ((Show-RcsMessage ("This job has problems and won't run until they're fixed:`n`n- " + (($errs | ForEach-Object Title) -join "`n- ") + "`n`nSave anyway?") 'Save job' 'YesNo' 'Warning' $E.Win) -ne 'Yes') { return }
-        }
+        $script:RcsSavedWithErrors = $(if ($errs.Count -and $Action -eq 'Save') { @($errs | ForEach-Object Title) } else { $null })   # saved; a notice says what to fix
         if ($j.ScheduleType -ne 'Manual') {
             try { [void](ConvertFrom-RcsScheduleText $j.ScheduleStart) } catch { Show-RcsMessage 'Enter a valid start date and time (e.g. 22:00).' 'Schedule' 'OK' 'Warning' $E.Win | Out-Null; return }
         }
@@ -3954,7 +4047,7 @@ function Update-RcsEditorPreview {
                 Bg = $E.Win.Resources[$bg]; Fg = $E.Win.Resources[$fg]; FixLabel = $x.FixLabel; Index = $i
                 FixVisibility = $(if ($x.Fix) { 'Visible' } else { 'Collapsed' }) })
         }
-        if (-not $rows.Count) { [void]$rows.Add([pscustomobject]@{ Title = 'No known problems'; Body = 'This doesn''t guarantee success. Simulate to see exactly what will happen.'; Glyph = '✓'; Bg = $E.Win.Resources['OkSoftBrush']; Fg = $E.Win.Resources['OkBrush']; FixLabel = ''; Index = -1; FixVisibility = 'Collapsed' }) }
+        if (-not $rows.Count) { [void]$rows.Add([pscustomobject]@{ Title = 'No known problems'; Body = 'This doesn''t guarantee success. Preview to see exactly what will happen.'; Glyph = '✓'; Bg = $E.Win.Resources['OkSoftBrush']; Fg = $E.Win.Resources['OkBrush']; FixLabel = ''; Index = -1; FixVisibility = 'Collapsed' }) }
         $E.LstIssues.ItemsSource = $rows
         $errs = @($issues | Where-Object { $_.Level -eq 'Error' }).Count
         $warns = @($issues | Where-Object { $_.Level -eq 'Warning' }).Count
@@ -4012,7 +4105,7 @@ function Get-RcsRowState($Job) {
                     $left = Get-RcsRunSecondsLeft $run
                     $st.Text = ('{0:0}%' -f [Math]::Floor($pct)) + $(if ($left -ge 0) { ' · ' + (Format-RcsDuration ([TimeSpan]::FromSeconds([Math]::Ceiling($left)))) + ' left' } else { '' })
                     $st.Value = $pct
-                } else { $st.Text = $(if ($run.Simulate) { 'Simulating' } else { 'Running' }) + " · $($run.Copied) files"; $st.Busy = $true }
+                } else { $st.Text = $(if ($run.Simulate) { 'Previewing' } else { 'Running' }) + " · $($run.Copied) files"; $st.Busy = $true }
                 $st.Brush = 'AccentBrush'
             }
             'Paused'   { $st.Text = "Paused · $($run.Copied) files"; $st.Brush = 'WarnBrush' }
@@ -4105,7 +4198,7 @@ function Update-RcsJobsFooter {
     $running = @($active | Where-Object { $_.State -in @('Starting','Running','Paused') }).Count
     $queued = @($active | Where-Object { $_.State -eq 'Queued' }).Count
     $max = [int]$script:Settings.MaxConcurrent
-    $script:M.TxtSlots.Text = "$running of $max job slots in use" + $(if ($queued) { " · $queued waiting" } else { '' })
+    $script:M.TxtSlots.Text = "$running of $max running" + $(if ($queued) { " · $queued waiting" } else { '' })
     $script:M.TxtJobsFooter.Text = "$(@($script:Jobs).Count) jobs · $running running · $queued waiting"
     $caps = Get-RcsCapabilities
     $script:M.TxtHeaderStatus.Text = $(if ($caps.Found) { "robocopy $($caps.Version)" } else { 'robocopy.exe not found' }) + $(if (Test-RcsIsAdmin) { ' · administrator' } else { '' })
@@ -4116,22 +4209,22 @@ function Save-RcsJobsUi { Save-RcsJobs $script:Jobs }
 function Export-RcsJobsUi {
     $sel = @(Get-RcsSelectedJobs)
     if (-not $sel.Count) { $sel = @($script:Jobs) }
-    if (-not $sel.Count) { Show-RcsMessage 'There are no jobs to export yet.' | Out-Null; return }
+    if (-not $sel.Count) { Show-RcsToast 'There are no jobs to export yet.'; return }
     $name = $(if ($sel.Count -eq 1) { ([string]$sel[0].Name -replace '[\\/:*?"<>|]', '_') } else { "RoboCopy jobs $($env:COMPUTERNAME)" })
     $p = Select-RcsSaveFile 'RoboCopy Studio Pro jobs (*.rcsjob)|*.rcsjob' "$name.rcsjob"
     if (-not $p) { return }
     Export-RcsJobFile $sel $p
     $what = $(if ($sel.Count -eq 1) { "'$($sel[0].Name)'" } else { "$($sel.Count) jobs" })
-    Show-RcsMessage "Exported $what to:`n$p`n`nOn the other computer, open RoboCopy Studio Pro and click Import…. Passwords aren't included; saved credentials and mail servers are matched by name." 'Export jobs' | Out-Null
+    Show-RcsToast "Exported $what to $p. On the other computer, click Import…; passwords aren't included." 'Ok'
 }
 
 function Import-RcsJobFileUi {
     $p = Select-RcsOpenFile 'RoboCopy Studio Pro jobs (*.rcsjob)|*.rcsjob|All files (*.*)|*.*'
     if (-not $p) { return }
     try { $r = Read-RcsJobFile $p $script:Jobs }
-    catch { Show-RcsMessage $_.Exception.Message 'Import jobs' 'OK' 'Warning' | Out-Null; return }
+    catch { Show-RcsToast $_.Exception.Message 'Warn'; return }
     $new = @($r.Jobs)
-    if (-not $new.Count) { Show-RcsMessage 'That file has no jobs in it.' 'Import jobs' | Out-Null; return }
+    if (-not $new.Count) { Show-RcsToast 'That file has no jobs in it.' 'Warn'; return }
     $script:Jobs = Import-RcsJobs                   # reload so a concurrent save isn't lost
     foreach ($j in $new) { $j.Id = Get-RcsNextJobId $script:Jobs; [void]$script:Jobs.Add($j) }
     Save-RcsJobsUi; Update-RcsJobsGrid -Full
@@ -4141,7 +4234,8 @@ function Import-RcsJobFileUi {
     if ($n.MissingMail.Count) { $msg += "`n`nAdd these mail servers (Settings › Email servers): $($n.MissingMail -join ', '). Until then the default server is used." }
     if ($n.Scheduled.Count) { $msg += "`n`nScheduled jobs need their Windows task created here: open each one and click Save. ($($n.Scheduled -join ', '))" }
     if ($n.Scripts.Count) { $msg += "`n`nThese jobs run pre- or post-run scripts; check the script paths exist here before enabling: $($n.Scripts -join ', ')." }
-    Show-RcsMessage $msg 'Import jobs' | Out-Null
+    # Only keep the dialog when there's something to do on this computer; otherwise a notice is enough.
+    if ($n.MissingCreds.Count -or $n.MissingMail.Count -or $n.Scheduled.Count -or $n.Scripts.Count) { Show-RcsMessage $msg 'Import jobs' | Out-Null } else { Show-RcsToast $msg 'Ok' }
 }
 
 function Start-RcsJobsUi($Jobs, [bool]$Simulate) {
@@ -4149,10 +4243,10 @@ function Start-RcsJobsUi($Jobs, [bool]$Simulate) {
     foreach ($job in @($Jobs)) {
         $Simulate = $askedSim
         $existing = $script:Runs[[int]$job.Id]
-        if ($existing -and -not $existing.Finalized) { Show-RcsMessage "'$($job.Name)' is already running or waiting." | Out-Null; continue }
-        if (-not $Simulate -and -not $job.Enabled) { Show-RcsMessage "'$($job.Name)' is disabled. Enable it first (right-click > Enable / disable job)." | Out-Null; continue }
+        if ($existing -and -not $existing.Finalized) { Show-RcsToast "'$($job.Name)' is already running or waiting."; continue }
+        if (-not $Simulate -and -not $job.Enabled) { Show-RcsToast "'$($job.Name)' is disabled. Turn it on with Enable / disable first." 'Warn'; continue }
         $errs = @(@(Get-RcsIssues $job -ForRun) | Where-Object { $_.Level -eq 'Error' })
-        if ($errs.Count) { Show-RcsMessage ("'$($job.Name)' can't run yet:`n`n- " + (($errs | ForEach-Object Title) -join "`n- ")) 'Can''t run' 'OK' 'Warning' | Out-Null; continue }
+        if ($errs.Count) { Show-RcsToast ("'$($job.Name)' can't run yet: " + (($errs | ForEach-Object Title) -join '; ') + '. Open it to fix.') 'Warn'; continue }
         if ($job.AlwaysSimulate) { $Simulate = $true }   # 'Simulate job' is ticked: never a real run
         $destructive = $job.Mode -in @('Mirror','Move')
         if ($destructive -and -not $Simulate) {
@@ -4185,7 +4279,7 @@ function Switch-RcsPauseUi($Jobs) {
         if (-not $run -or $run.Finalized) { continue }
         if ($run.Paused) { [void](Resume-RcsRun $run) }
         elseif ($run.State -eq 'Running') {
-            if (-not (Suspend-RcsRun $run)) { Show-RcsMessage "Couldn't pause '$($job.Name)'." | Out-Null }
+            if (-not (Suspend-RcsRun $run)) { Show-RcsToast "Couldn't pause '$($job.Name)'." 'Warn' }
         }
     }
     Update-RcsJobsGrid
@@ -4194,8 +4288,9 @@ function Switch-RcsPauseUi($Jobs) {
 function Edit-RcsJobUi($Job) {
     if ($Job) {
         $run = $script:Runs[[int]$Job.Id]
-        if ($run -and -not $run.Finalized) { Show-RcsMessage "'$($Job.Name)' is running. Changes apply from its next run." | Out-Null }
+        if ($run -and -not $run.Finalized) { Show-RcsToast "'$($Job.Name)' is running. Changes apply from its next run." }
     }
+    $script:RcsSavedWithErrors = $null
     $r = Show-RcsJobEditor $Job
     if (-not $r) { return }
     $j = $r.Job
@@ -4204,25 +4299,28 @@ function Edit-RcsJobUi($Job) {
     for ($i = 0; $i -lt $script:Jobs.Count; $i++) { if ([int]$script:Jobs[$i].Id -eq [int]$j.Id) { $idx = $i; break } }
     if ($idx -ge 0) { $script:Jobs[$idx] = $j } else { [void]$script:Jobs.Add($j) }
     Save-RcsJobsUi
-    Sync-RcsSchedule $j
-    if ($script:RcsRunAsChanged) { $script:RcsRunAsChanged = $false; Update-RcsAllSchedulesUi $j }
+    if ($script:RcsRunAsChanged) { $script:RcsTaskCredKeep = $true }   # the password typed for this job is reused for the others
+    try { Sync-RcsSchedule $j } finally { $script:RcsTaskCredKeep = $false }
+    if ($script:RcsRunAsChanged) { $script:RcsRunAsChanged = $false; if ($script:RcsSyncOk) { Update-RcsAllSchedulesUi $j } }
+    $script:RcsTaskCred = $null
     Update-RcsNextRunTexts
     Update-RcsJobsGrid -Full
+    if ($script:RcsSavedWithErrors) {
+        Show-RcsToast ("Saved. '$($j.Name)' won't run until this is fixed: " + ($script:RcsSavedWithErrors -join '; ') + '.') 'Warn'
+        $script:RcsSavedWithErrors = $null
+    }
     if ($r.Action -eq 'Run') { Start-RcsJobsUi @($j) $false }
     elseif ($r.Action -eq 'Simulate') { Start-RcsJobsUi @($j) $true }
 }
 
 function Sync-RcsSchedule($Job) {
+    $script:RcsSyncOk = $false   # set when the schedule really exists afterwards (callers that loop stop on a failure)
     try {
-        if ($Job.ScheduleType -eq 'Manual') { Unregister-RcsJobTask $Job; return }
+        if ($Job.ScheduleType -eq 'Manual') { Unregister-RcsJobTask $Job; $script:RcsSyncOk = $true; return }
         if (-not (Test-RcsIsAdmin) -and (Test-RcsTaskNeedsAdmin)) {
             $ans = Show-RcsMessage "The job was saved, but its schedule runs as $(Get-RcsTaskAccountText), and creating that needs administrator rights.`n`nRestart RoboCopy Studio Pro as administrator now? Then open the job and save it again.`n`nTip: schedules that run as you (Set Schedule > Run as: Me) need no administrator rights." 'Schedule not created' 'YesNo' 'Warning'
             if ($ans -eq 'Yes') { Restart-RcsAsAdmin }
             return
-        }
-        if ($Job.Mode -in @('Mirror','Move')) {
-            $ans = Show-RcsMessage "This scheduled $($Job.Mode) job will delete files without a review each time it runs.`n`nSimulate it first and check the results. Create the schedule?" 'Unattended deletes' 'YesNo' 'Warning'
-            if ($ans -ne 'Yes') { Unregister-RcsJobTask $Job; return }
         }
         $cred = $null
         $acct = ([string]$script:Settings.TaskAccount).Trim()
@@ -4231,7 +4329,7 @@ function Sync-RcsSchedule($Job) {
             if ($script:RcsTaskCred -and $script:RcsTaskCred.UserName -ieq $acct) { $cred = $script:RcsTaskCred }
             else {
                 $in = Show-RcsInput @{ Prompt = "Password for $acct, so this schedule can run even when it's signed out. Windows Task Scheduler stores it; RoboCopy Studio Pro does not.`n`nTo skip this, tick 'Only while that account is signed in' in Settings > Scheduled runs."; Label3 = 'Password' }
-                if (-not $in -or -not $in.Value3) { Show-RcsMessage 'No password entered, so the schedule was not created.' | Out-Null; return }
+                if (-not $in -or -not $in.Value3) { Show-RcsToast 'No password entered, so the schedule was not created.' 'Warn'; return }
                 $cred = New-Object System.Management.Automation.PSCredential($acct, (ConvertTo-SecureString $in.Value3 -AsPlainText -Force))
                 if ($script:RcsTaskCredKeep) { $script:RcsTaskCred = $cred }
             }
@@ -4247,7 +4345,8 @@ function Sync-RcsSchedule($Job) {
         }
         $reg = Register-RcsJobTask $Job $cred
         $made = @(Get-RcsTaskList | Where-Object { $_.TaskName -like "RoboCopy Studio Pro - $($Job.Id) - *" })
-        if (-not $made.Count) {
+        if ($made.Count) { $script:RcsSyncOk = $true }
+        else {
             # Say exactly what happened, so it can be fixed: what Windows returned, and what the Task Scheduler folder holds.
             $d = New-Object System.Collections.Generic.List[string]
             $d.Add("Schedule: $($Job.ScheduleType) $($Job.ScheduleStart)  ·  enabled: $($Job.Enabled)  ·  run as: $(Get-RcsTaskAccountText)")
@@ -4283,11 +4382,19 @@ function Sync-RcsSchedule($Job) {
 function Update-RcsAllSchedulesUi($Except = $null) {
     $jobs = @($script:Jobs | Where-Object { $_.ScheduleType -ne 'Manual' -and $_.Enabled -and (-not $Except -or [int]$_.Id -ne [int]$Except.Id) })
     if (-not $jobs.Count) { return }
-    $ans = Show-RcsMessage "$($jobs.Count) other scheduled job(s) still run as the previous account. Re-create their schedules now to run as $(Get-RcsTaskAccountText)?" 'Scheduled runs' 'YesNo' 'Question'
-    if ($ans -ne 'Yes') { return }
     $script:RcsTaskCredKeep = $true
-    try { foreach ($j in $jobs) { Sync-RcsSchedule $j } } finally { $script:RcsTaskCredKeep = $false; $script:RcsTaskCred = $null }
+    $ok = 0
+    try {
+        foreach ($j in $jobs) {
+            Sync-RcsSchedule $j
+            if (-not $script:RcsSyncOk) { break }   # cancelled or refused: don't ask again for every other job
+            $ok++
+        }
+    } finally { $script:RcsTaskCredKeep = $false; $script:RcsTaskCred = $null }
     Update-RcsTaskCache; Update-RcsJobsGrid -Full
+    $s = { param($n) "$n other schedule$(if ($n -ne 1) { 's' })" }
+    if ($ok -eq $jobs.Count) { Show-RcsToast "Updated $(& $s $ok) to run as $(Get-RcsTaskAccountText)." 'Ok' }
+    else { Show-RcsToast "Updated $(& $s $ok); $($jobs.Count - $ok) still run as the previous account. Open each one and click Save to update it." 'Warn' }
 }
 
 function Remove-RcsJobsUi($Jobs) {
@@ -4296,7 +4403,7 @@ function Remove-RcsJobsUi($Jobs) {
     if ((Show-RcsMessage "Delete these jobs?`n`n$names`n`nTheir schedules are removed too. History and logs are kept." 'Delete jobs' 'YesNo' 'Warning') -ne 'Yes') { return }
     foreach ($j in $Jobs) {
         $run = $script:Runs[[int]$j.Id]
-        if ($run -and -not $run.Finalized) { Show-RcsMessage "'$($j.Name)' is running; stop it first." | Out-Null; continue }
+        if ($run -and -not $run.Finalized) { Show-RcsToast "'$($j.Name)' is running; stop it first." 'Warn'; continue }
         try { Unregister-RcsJobTask $j } catch {}
         $item = $script:Jobs | Where-Object { [int]$_.Id -eq [int]$j.Id } | Select-Object -First 1
         if ($item) { [void]$script:Jobs.Remove($item) }
@@ -4333,20 +4440,27 @@ function Open-RcsLog([string]$Path, $Entry = $null) {
         Show-RcsMessage ("This run stopped before Robocopy started, so there's no log file.`n`n$($Entry.Meaning)`n`nRun by: $($Entry.RunBy)" + $tip) 'Run details' | Out-Null
         return
     }
-    Show-RcsMessage 'No log file yet for this job.' | Out-Null
+    Show-RcsToast 'No log file yet for this job.'
 }
 #endregion
 
 #region ===== Progress window =====
 function Show-RcsProgress($Run) {
-    if (-not $Run) { Show-RcsMessage 'This job hasn''t run in this session yet. Check the History tab for earlier runs.' | Out-Null; return }
+    if (-not $Run) { Show-RcsToast 'This job hasn''t run in this session yet. The History tab has earlier runs.'; return }
     $existing = $script:ProgressWindows[$Run.RunId]
     if ($existing) { $existing.Activate() | Out-Null; return }
     $w = New-RcsWindow $script:RcsProgressXaml
     $w.Owner = $script:Main
     $w.Tag = $Run
-    $w.Title = "$($Run.JobName) — " + $(if ($Run.Simulate) { 'Simulation' } else { 'Progress' })
-    $w.FindName('TxtJob').Text = $Run.JobName + $(if ($Run.Simulate) { '  (simulation — nothing is changed)' } else { '' })
+    $w.Title = "$($Run.JobName) — " + $(if ($Run.Simulate) { 'Preview' } else { 'Progress' })
+    $w.FindName('TxtJob').Text = $Run.JobName + $(if ($Run.Simulate) { '  (preview — nothing is changed)' } else { '' })
+    # A preview copies nothing, so its numbers are what Start *would* do.
+    if ($Run.Simulate) {
+        $w.FindName('LblCopied').Text = 'Files to copy'; $w.FindName('LblBytes').Text = 'Data to copy'
+        $w.FindName('LblExtras').Text = $(if ($Run.Mode -eq 'Mirror') { 'Would delete' } else { 'Dest. only' })
+    } else {
+        $w.FindName('LblExtras').Text = $(if ($Run.Mode -eq 'Mirror') { 'Deleted' } else { 'Dest. only' })
+    }
     $job = $script:Jobs | Where-Object { [int]$_.Id -eq [int]$Run.JobId } | Select-Object -First 1
     if ($job) { $w.FindName('TxtPaths').Text = "$($job.Source)   →   $(Get-RcsEffectiveDestination $job)" }
     $lines = New-Object System.Collections.ObjectModel.ObservableCollection[string]
@@ -4373,7 +4487,7 @@ function Show-RcsProgress($Run) {
     $w.FindName('BtnStop').Add_Click({
         $win = [System.Windows.Window]::GetWindow($this); $r = $win.Tag
         if ($r.Finalized) { return }
-        if ((Show-RcsMessage 'Stop this job? Files already copied stay copied; nothing is rolled back.' 'Stop job' 'YesNo' 'Question' $win) -eq 'Yes') { Stop-RcsRun $r }
+        Stop-RcsRun $r   # no confirmation: files already copied stay copied, and the job can simply be started again
     })
     $w.FindName('BtnPause').Add_Click({
         $win = [System.Windows.Window]::GetWindow($this); $r = $win.Tag
@@ -4392,8 +4506,8 @@ function Update-RcsProgressWindow($W) {
     $lines = $W.Resources['RcsLines']
     $state = $r.State
     $label = switch ($state) {
-        'Queued' { $r.StateText } 'Starting' { 'Starting' } 'Estimating' { 'Counting files' } 'Running' { $(if ($r.Simulate) { 'Simulating' } else { 'Running' }) } 'Paused' { 'Paused' }
-        'Completed' { $(if ($r.Simulate) { 'Simulation finished' } else { $r.Result }) } 'Failed' { 'Failed' } 'Cancelled' { 'Stopped' } default { $state }
+        'Queued' { $r.StateText } 'Starting' { 'Starting' } 'Estimating' { 'Counting files' } 'Running' { $(if ($r.Simulate) { 'Previewing' } else { 'Running' }) } 'Paused' { 'Paused' }
+        'Completed' { $(if ($r.Simulate) { 'Preview finished' } else { $r.Result }) } 'Failed' { 'Failed' } 'Cancelled' { 'Stopped' } default { $state }
     }
     if ($r.StopRequested -and -not $r.Done) { $label = 'Stopping' }
     $W.FindName('TxtState').Text = $label
@@ -4436,7 +4550,7 @@ function Update-RcsProgressWindow($W) {
             'Estimating' { 'Counting what needs to be copied with a quick dry run (same settings, nothing is changed), so progress can show a percentage and time left. Click Skip counting to start straight away.' }
             { $_ -in 'Running','Paused' } {
                 if ($tb -ge 0) { "Total from a dry run before the copy started. Speed and time left are measured from what Robocopy is writing right now, including large files still in progress." + $(if ($avg -gt 0) { " Average so far: $(Format-RcsBytes $avg)/s." } else { '' }) }
-                elseif ($r.Simulate) { 'Simulation: listing what would be copied and deleted. Nothing is changed.' }
+                elseif ($r.Simulate) { 'Preview: checking what Start would copy, update and delete. Nothing is changed.' }
                 else { "No total for this run (counting was skipped or isn't used for this job), so progress shows activity. Speed is measured from what Robocopy is writing right now." }
             }
             default { '' } })
@@ -4445,12 +4559,41 @@ function Update-RcsProgressWindow($W) {
     $W.FindName('BtnPause').IsEnabled = (-not $r.Done -and $state -in @('Running','Paused'))
     $W.FindName('BtnStop').IsEnabled = (-not $r.Done)
     if ($r.Done) {
-        $note = "Exit code $($r.ExitCode): $($r.Meaning)."
-        if ($r.Simulate) { $note = "Simulation only — nothing was copied or deleted. Would copy $('{0:N0}' -f $r.Copied) files; $('{0:N0}' -f $r.Extras) extra items in the destination. " + $note }
+        $note = $(if ($r.Simulate -and $r.State -eq 'Completed') { "Robocopy exit code $($r.ExitCode) (preview)." } else { "Robocopy exit code $($r.ExitCode): $($r.Meaning)." })
+        if ($r.Simulate) {
+            $note = $(if ($r.State -eq 'Completed') { Get-RcsPreviewSummary $r } else { "The preview didn't finish ($($r.Meaning)), so it can't say what Start would do. Nothing was changed." }) + "`n`n" + $note
+        }
         if ($r.VerifyText) { $note += " Checksums: $($r.VerifyText)." }
         if ($r.MailStatus -and $r.MailStatus -ne 'Not sent') { $note += " Email: $($r.MailStatus)." }
         $W.FindName('TxtNote').Text = $note
     }
+}
+
+# Plain-language result of a preview: what Start would do to this pair of folders.
+function Get-RcsPreviewSummary($r) {
+    $n = { param($v, $one, $many) '{0:N0} {1}' -f [long]$v, $(if ([long]$v -eq 1) { $one } else { $many }) }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $copied = [long]$r.Copied
+    $lines.Add('Preview finished. Nothing was copied, changed or deleted. If you start this job now' + $(if ($copied) { " ($(Format-RcsBytes $r.Bytes) to copy):" } else { ':' }))
+    if (-not $copied -and -not [long]$r.Extras) { $lines.Add('  •  Nothing to do: the destination already matches the source.') }
+    else {
+        if ([long]$r.NewFiles)   { $lines.Add("  •  $(& $n $r.NewFiles 'new file' 'new files') would be copied.") }
+        if ([long]$r.Updated)    { $lines.Add("  •  $(& $n $r.Updated 'file' 'files') would be updated (changed in the source).") }
+        if ([long]$r.OlderFiles) { $lines.Add("  •  Conflict: $(& $n $r.OlderFiles 'file is' 'files are') newer in the destination than in the source. Unless the job skips newer destination files, the older source copy would replace it.") }
+        if (-not ([long]$r.NewFiles + [long]$r.Updated + [long]$r.OlderFiles) -and $copied) { $lines.Add("  •  $(& $n $copied 'file' 'files') would be copied.") }
+        if ([long]$r.Extras) {
+            switch ($r.Mode) {
+                'Mirror' { $lines.Add("  •  $(& $n $r.Extras 'item' 'items') in the destination $(if ([long]$r.Extras -eq 1) { "isn't" } else { "aren't" }) in the source and would be DELETED.") }
+                default  { $lines.Add("  •  $(& $n $r.Extras 'item exists' 'items exist') only in the destination and would be left alone.") }
+            }
+        }
+        if ($r.Mode -eq 'Move' -and $copied) { $lines.Add("  •  The copied files would be DELETED from the source afterwards (Move).") }
+    }
+    $ff = $r['FooterFiles']
+    $same = $(if ($ff) { [long]$ff.Skipped } else { [long]$r.SameFiles })
+    if ($same) { $lines.Add("  •  $(& $n $same 'file is' 'files are') already the same (or skipped by the job's settings) and would be left as they are.") }
+    if ([long]$r.Failed) { $lines.Add("  •  $(& $n $r.Failed 'item' 'items') couldn't be read; see the log.") }
+    return ($lines -join "`n")
 }
 
 function Add-RcsRunLinesToUi($Run) {
@@ -4480,7 +4623,7 @@ function Show-RcsReview($Run, $Job) {
     if ($isMove) {
         $count = $Run.Copied
         $w.FindName('TxtHeadline').Text = "This job will move $('{0:N0}' -f $count) files and delete them from the source"
-        $w.FindName('TxtExplain').Text = "Each file is deleted from $($Job.Source) after it copies to $eff. Robocopy is not a backup and can't undo this. This list is from a dry run just now; files can change before the real run."
+        $w.FindName('TxtExplain').Text = "Each file is deleted from $($Job.Source) after it copies to $eff. Robocopy is not a backup and can't undo this. This list is from a preview just now; files can change before the real run."
         $items = @($Run.CopiedFiles | Select-Object -First 50000 | ForEach-Object { [pscustomobject]@{ Kind = 'File'; Path = $_; SizeText = '' } })
         $expected = Split-Path -Leaf ($Job.Source.TrimEnd('\'))
         $w.FindName('TxtWillDelete').Text = '{0:N0}' -f $count
@@ -4488,7 +4631,7 @@ function Show-RcsReview($Run, $Job) {
     } else {
         $count = $Run.Extras
         $w.FindName('TxtHeadline').Text = $(if ($count) { "This job will delete $('{0:N0}' -f $count) items from the destination" } else { 'Nothing will be deleted from the destination' })
-        $w.FindName('TxtExplain').Text = "Mirror removes anything in $eff that isn't in the source. Robocopy is not a backup and can't undo this. This list is from a dry run just now; changing the job voids it."
+        $w.FindName('TxtExplain').Text = "Mirror removes anything in $eff that isn't in the source. Robocopy is not a backup and can't undo this. This list is from a preview just now; changing the job voids it."
         $items = @($Run.ExtraItems | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind; Path = $_.Path; SizeText = $(if ($_.Kind -eq 'File') { Format-RcsBytes $_.Size } else { '' }) } })
         $expected = Split-Path -Leaf ($eff.TrimEnd('\'))
         $w.FindName('TxtWillDelete').Text = '{0:N0}' -f $count
@@ -4555,7 +4698,7 @@ function Invoke-RcsTick {
                 $snap = ($run.JobSnapshot | ConvertFrom-Json); $now = $(if ($nowJson) { $nowJson | ConvertFrom-Json } else { $null })
                 foreach ($o in @($snap, $now)) { if ($o) { foreach ($p in 'LastRun','LastResult','LastExit','LastLog') { $o.$p = $null } } }
                 $same = $now -and (($snap | ConvertTo-Json -Depth 8 -Compress) -eq ($now | ConvertTo-Json -Depth 8 -Compress))
-                if (-not $same) { Show-RcsMessage 'The job changed while the dry run was running, so the review is out of date. Start it again.' | Out-Null }
+                if (-not $same) { Show-RcsToast 'The job changed while its preview was running, so it was not started. Start it again.' 'Warn' }
                 elseif (Show-RcsReview $run $job) {
                     if ($w) { $w.Close() }
                     $ff = $run['FooterFiles']; $fb = $run['FooterBytes']
@@ -4565,7 +4708,7 @@ function Invoke-RcsTick {
                     Show-RcsProgress $real
                 }
             } elseif ($run.ThenReview) {
-                Show-RcsMessage "The dry run for '$($run.JobName)' didn't finish ($($run.Meaning)), so the job was not started." 'Not started' 'OK' 'Warning' | Out-Null
+                Show-RcsToast "The preview for '$($run.JobName)' didn't finish ($($run.Meaning)), so the job was not started." 'Warn'
             }
         }
     }
@@ -4644,7 +4787,7 @@ function Save-RcsSettingsUi {
     $s.HistoryKeepDays = [Math]::Max(1, (ConvertTo-RcsInt $M.TxtHistDays.Text 365))
     $newScope = $(if ($M.CmbSecretScope.SelectedIndex -eq 1) { 'LocalMachine' } else { 'CurrentUser' })
     if ($newScope -ne $s.SecretScope -and (@($s.SmtpServers) + @($s.Credentials)).Count) {
-        Show-RcsMessage 'Saved passwords keep their old protection. Re-enter them (Edit each email server / credential) to apply the new setting.' | Out-Null
+        Show-RcsToast 'Saved passwords keep their old protection. Re-enter them (Edit each email server / credential) to apply the new setting.' 'Warn'
     }
     $s.SecretScope = $newScope
     $s.SameDestinationGuard = [bool]$M.ChkDestGuard.IsChecked
@@ -4696,7 +4839,7 @@ function Show-RcsMainWindow {
     $w.Title = "$script:AppName  $(Get-RcsVersionText)"
     $M = @{}
     $names = 'NavJobs','NavHistory','NavSettings','BtnTheme','IcoMoon','IcoSun','BtnLogo','ImgLogo','BtnAbout','TxtHeaderStatus','PageJobs','PageHistory','PageSettings','TabsSettings',
-             'BtnNewJob','BtnNewJob2','BtnStart','BtnStop','BtnPause','BtnSimulate','BtnProgress','BtnEdit','BtnToggle','TxtSearch','TxtSlots','TxtJobsFooter','GridJobs','EmptyJobs',
+             'ToastBar','ToastGlyph','ToastText','BtnNewJob','BtnNewJob2','BtnStart','BtnStop','BtnPause','BtnSimulate','BtnProgress','BtnEdit','BtnToggle','TxtSearch','TxtSlots','TxtJobsFooter','GridJobs','EmptyJobs',
              'MnuNew','MnuStart','MnuStop','MnuPause','MnuProgress','MnuSimulate','MnuEdit','MnuDuplicate','MnuToggle','MnuScript','MnuCopyCmd','MnuExport','MnuImport','MnuExportJobs','MnuImportJobs','BtnImportJobs','BtnExportJobs','BtnImportJobs2','MnuReplace','MnuRefresh','MnuDelete',
              'TxtHistSearch','CmbHistRange','CmbHistResult','BtnHistPurge','BtnHistHtml','BtnHistCsv','GridHistory','MnuHistLog','MnuHistCmd','MnuHistRefresh',
              'RbTaskSystem','RbTaskUser','RbTaskMe','ChkTaskSignedIn','TxtTaskAccount','TxtTaskStatus','BtnTasksOff','BtnTasksOn','TxtMaxConc','TxtDefThreads','TxtDefRetries','TxtDefWait','TxtDefIpg',
@@ -4710,6 +4853,7 @@ function Show-RcsMainWindow {
         $M[$n] = $c
     }
     $script:M = $M
+    $M.ToastBar.Add_MouseLeftButtonUp({ if ($script:RcsToastTimer) { $script:RcsToastTimer.Stop() }; $script:M.ToastBar.Visibility = 'Collapsed' })
 
     # ---- navigation ----
     $nav = {
@@ -4730,9 +4874,9 @@ function Show-RcsMainWindow {
     $M.BtnNewJob.Add_Click({ Invoke-RcsUi { Edit-RcsJobUi $null } })
     $M.BtnNewJob2.Add_Click({ Invoke-RcsUi { Edit-RcsJobUi $null } })
     $M.MnuNew.Add_Click({ Invoke-RcsUi { Edit-RcsJobUi $null } })
-    $start = { Invoke-RcsUi { $j = @(Get-RcsSelectedJobs); if (-not $j.Count) { Show-RcsMessage 'Select one or more jobs first.' | Out-Null; return }; Start-RcsJobsUi $j $false } }
+    $start = { Invoke-RcsUi { $j = @(Get-RcsSelectedJobs); if (-not $j.Count) { Show-RcsToast 'Select one or more jobs first.'; return }; Start-RcsJobsUi $j $false } }
     $M.BtnStart.Add_Click($start); $M.MnuStart.Add_Click($start)
-    $sim = { Invoke-RcsUi { $j = @(Get-RcsSelectedJobs); if (-not $j.Count) { Show-RcsMessage 'Select a job first.' | Out-Null; return }; Start-RcsJobsUi $j $true } }
+    $sim = { Invoke-RcsUi { $j = @(Get-RcsSelectedJobs); if (-not $j.Count) { Show-RcsToast 'Select a job first.'; return }; Start-RcsJobsUi $j $true } }
     $M.BtnSimulate.Add_Click($sim); $M.MnuSimulate.Add_Click($sim)
     $stop = { Invoke-RcsUi { Stop-RcsJobsUi (Get-RcsSelectedJobs) } }
     $M.BtnStop.Add_Click($stop); $M.MnuStop.Add_Click($stop)
@@ -4743,7 +4887,7 @@ function Show-RcsMainWindow {
     $edit = { Invoke-RcsUi { $j = @(Get-RcsSelectedJobs) | Select-Object -First 1; if ($j) { Edit-RcsJobUi $j } } }
     $M.BtnEdit.Add_Click($edit); $M.MnuEdit.Add_Click($edit)
     $M.MnuDuplicate.Add_Click({ Invoke-RcsUi { Copy-RcsJobUi (@(Get-RcsSelectedJobs) | Select-Object -First 1) } })
-    $toggle = { Invoke-RcsUi { $sel = @(Get-RcsSelectedJobs); if (-not $sel.Count) { Show-RcsMessage 'Select a job first.' | Out-Null; return }; Switch-RcsEnabledUi $sel } }
+    $toggle = { Invoke-RcsUi { $sel = @(Get-RcsSelectedJobs); if (-not $sel.Count) { Show-RcsToast 'Select a job first.'; return }; Switch-RcsEnabledUi $sel } }
     $M.MnuToggle.Add_Click($toggle); $M.BtnToggle.Add_Click($toggle)
     $M.MnuDelete.Add_Click({ Invoke-RcsUi { Remove-RcsJobsUi (Get-RcsSelectedJobs) } })
     $M.MnuRefresh.Add_Click({ Invoke-RcsUi { Update-RcsJobsGrid -Full } })
@@ -4753,7 +4897,7 @@ function Show-RcsMainWindow {
     $M.MnuScript.Add_Click({ Invoke-RcsUi {
         $j = @(Get-RcsSelectedJobs) | Select-Object -First 1; if (-not $j) { return }
         $p = Select-RcsSaveFile 'PowerShell script (*.ps1)|*.ps1' (($j.Name -replace '[\\/:*?"<>|]', '_') + '.ps1')
-        if ($p) { Export-RcsJobScript $j $p; Show-RcsMessage "Saved $p" | Out-Null } } })
+        if ($p) { Export-RcsJobScript $j $p; Show-RcsToast "Saved $p" 'Ok' } } })
     $M.MnuExportJobs.Add_Click({ Invoke-RcsUi { Export-RcsJobsUi } })
     $M.BtnExportJobs.Add_Click({ Invoke-RcsUi { Export-RcsJobsUi } })
     $M.MnuImportJobs.Add_Click({ Invoke-RcsUi { Import-RcsJobFileUi } })
@@ -4762,13 +4906,13 @@ function Show-RcsMainWindow {
     $M.MnuExport.Add_Click({ Invoke-RcsUi {
         $sel = @(Get-RcsSelectedJobs); if (-not $sel.Count) { $sel = @($script:Jobs) }
         $p = Select-RcsSaveFile 'CSV (*.csv)|*.csv' 'robocopy-jobs.csv'
-        if ($p) { Export-RcsJobsCsv $sel $p; Show-RcsMessage "Exported $($sel.Count) jobs." | Out-Null } } })
+        if ($p) { Export-RcsJobsCsv $sel $p; Show-RcsToast "Exported $($sel.Count) jobs." 'Ok' } } })
     $M.MnuImport.Add_Click({ Invoke-RcsUi {
         $p = Select-RcsOpenFile 'CSV (*.csv)|*.csv'
         if (-not $p) { return }
         $n = Import-RcsJobsCsv $p $script:Jobs
         Save-RcsJobsUi; Update-RcsJobsGrid -Full
-        Show-RcsMessage "Imported $n jobs. They start disabled so nothing runs before you review them." | Out-Null } })
+        Show-RcsToast "Imported $n jobs. They start disabled so nothing runs before you review them." 'Ok' } })
     $M.MnuReplace.Add_Click({ Invoke-RcsUi {
         $sel = @(Get-RcsSelectedJobs); $scope = $(if ($sel.Count) { "the $($sel.Count) selected jobs" } else { 'all jobs' })
         $r = Show-RcsInput @{ Prompt = "Find and replace in source and destination paths of $scope"; Label1 = 'Find'; Label2 = 'Replace with' }
@@ -4779,7 +4923,7 @@ function Show-RcsMainWindow {
             if ($a -ne $j.Source -or $b -ne $j.Destination) { $j.Source = $a; $j.Destination = $b; $n++ }
         }
         Save-RcsJobsUi; Update-RcsJobsGrid -Full
-        Show-RcsMessage "Updated $n jobs. Scheduled jobs pick up the change on their next run." | Out-Null } })
+        Show-RcsToast "Updated $n jobs. Scheduled jobs pick up the change on their next run." 'Ok' } })
     $M.TxtSearch.Add_TextChanged({ [System.Windows.Data.CollectionViewSource]::GetDefaultView($script:JobRows).Refresh() })
     $M.GridJobs.Add_MouseDoubleClick({
         param($sender, $e)
@@ -4826,18 +4970,18 @@ function Show-RcsMainWindow {
 
     # ---- settings ----
     foreach ($rb in 'RbTaskMe','RbTaskUser','RbTaskSystem') { $M[$rb].Add_Checked({ $script:M.ChkTaskSignedIn.IsEnabled = -not [bool]$script:M.RbTaskSystem.IsChecked }) }
-    $M.BtnSaveSettings.Add_Click({ Invoke-RcsUi { Save-RcsSettingsUi; Show-RcsMessage 'Settings saved.' | Out-Null } })
+    $M.BtnSaveSettings.Add_Click({ Invoke-RcsUi { Save-RcsSettingsUi; Show-RcsToast 'Settings saved.' 'Ok' } })
     $M.BtnLogFolder.Add_Click({ $p = Select-RcsFolder $script:M.TxtLogFolder.Text 'Default log folder'; if ($p) { $script:M.TxtLogFolder.Text = $p } })
     $M.BtnBackupFolder.Add_Click({ $p = Select-RcsFolder $script:M.TxtBackupFolder.Text 'Backup folder'; if ($p) { $script:M.TxtBackupFolder.Text = $p } })
-    $M.BtnBackupNow.Add_Click({ Invoke-RcsUi { Save-RcsSettingsUi; $z = Backup-RcsData; Show-RcsMessage "Backed up to:`n$z" | Out-Null } })
+    $M.BtnBackupNow.Add_Click({ Invoke-RcsUi { Save-RcsSettingsUi; $z = Backup-RcsData; Show-RcsToast "Backed up to $z" 'Ok' } })
     $M.BtnRestore.Add_Click({ Invoke-RcsUi {
-        if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) { Show-RcsMessage 'Stop running jobs before restoring.' | Out-Null; return }
+        if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) { Show-RcsToast 'Stop running jobs before restoring.' 'Warn'; return }
         $p = Select-RcsOpenFile 'Backup (*.zip)|*.zip'; if (-not $p) { return }
         if ((Show-RcsMessage 'Replace current jobs, settings and history with this backup?' 'Restore' 'YesNo' 'Warning') -ne 'Yes') { return }
         Restore-RcsData $p; Import-RcsSettings | Out-Null; Update-RcsSettingsUi; Update-RcsJobsGrid -Full
-        Show-RcsMessage 'Restored. Open scheduled jobs and save them again to re-create their schedules on this computer.' | Out-Null } })
-    $M.BtnTasksOn.Add_Click({ Invoke-RcsUi { $n = Set-RcsAllTasksEnabled $true; Update-RcsSettingsUi; Update-RcsJobsGrid -Full; Show-RcsMessage "Resumed $n schedules." | Out-Null } })
-    $M.BtnTasksOff.Add_Click({ Invoke-RcsUi { $n = Set-RcsAllTasksEnabled $false; Update-RcsSettingsUi; Update-RcsJobsGrid -Full; Show-RcsMessage "Paused $n schedules. Running jobs keep going." | Out-Null } })
+        Show-RcsToast 'Restored. Open scheduled jobs and save them again to re-create their schedules on this computer.' 'Ok' } })
+    $M.BtnTasksOn.Add_Click({ Invoke-RcsUi { $n = Set-RcsAllTasksEnabled $true; Update-RcsSettingsUi; Update-RcsJobsGrid -Full; Show-RcsToast "Resumed $n schedules." 'Ok' } })
+    $M.BtnTasksOff.Add_Click({ Invoke-RcsUi { $n = Set-RcsAllTasksEnabled $false; Update-RcsSettingsUi; Update-RcsJobsGrid -Full; Show-RcsToast "Paused $n schedules. Running jobs keep going." 'Ok' } })
 
     $M.BtnSmtpAdd.Add_Click({ Show-RcsSmtpForm $null })
     $M.BtnSmtpEdit.Add_Click({ $s = $script:M.LstSmtp.SelectedItem; if ($s) { Show-RcsSmtpForm $s.S } })
@@ -4861,11 +5005,11 @@ function Show-RcsMainWindow {
     })
     $M.BtnSmtpSave.Add_Click({ Invoke-RcsUi {
         $srv = Read-RcsSmtpForm
-        if (-not $srv.Name -or -not $srv.Host -or -not $srv.From) { Show-RcsMessage 'Name, SMTP server and From address are required.' | Out-Null; return }
-        if ($srv.Auth -eq 'Password' -and -not $srv.PasswordEnc) { Show-RcsMessage 'Enter the password for this server.' | Out-Null; return }
+        if (-not $srv.Name -or -not $srv.Host -or -not $srv.From) { Show-RcsToast 'Name, SMTP server and From address are required.' 'Warn'; return }
+        if ($srv.Auth -eq 'Password' -and -not $srv.PasswordEnc) { Show-RcsToast 'Enter the password for this server.' 'Warn'; return }
         $list = New-Object System.Collections.ArrayList
         foreach ($x in @($script:Settings.SmtpServers)) { if ($x -ne $script:SmtpEditing) { [void]$list.Add($x) } }
-        if (@($list | Where-Object { $_.Name -eq $srv.Name }).Count) { Show-RcsMessage "A server named '$($srv.Name)' already exists." | Out-Null; return }
+        if (@($list | Where-Object { $_.Name -eq $srv.Name }).Count) { Show-RcsToast "A server named '$($srv.Name)' already exists." 'Warn'; return }
         [void]$list.Add($srv)
         if (-not @($list | Where-Object { $_.IsDefault }).Count) { $srv.IsDefault = $true }
         $script:Settings.SmtpServers = @($list)

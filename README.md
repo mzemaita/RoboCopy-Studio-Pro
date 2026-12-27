@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.4.4-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.4.5-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -28,7 +28,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 | --- | --- |
 | **Complete job editor** | Copy mode, comparison, NTFS permissions, threads, filters, logging, retries and throttling on one screen, with the Robocopy switch shown for each option. |
 | **Live validation** | Detects conflicting or risky settings as you work, offers one-click fixes, and displays the exact `robocopy` command. |
-| **Dry runs** | Simulate any job to see every file it would copy or delete before anything changes. |
+| **Preview (dry run)** | Preview any job to see, in plain words, what Start would do: new files, updates, conflicts, deletes and files already the same. Nothing changes. |
 | **Protected deletes** | Mirror and Move jobs always show the delete list and require typed confirmation before they run. |
 | **Concurrent jobs** | Run several jobs at once with pause, resume and stop. Progress shows the percentage, files and data copied of the total, live speed, and time left. |
 | **Scheduling and alerts** | Schedule jobs with Windows Task Scheduler as your own account, a service account or Local System, watch scheduled runs live from the app, and send email notifications through your SMTP server. |
@@ -38,12 +38,18 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 
 <table>
 <tr>
+<td width="50%"><img src="screenshots/preview.png" alt="Preview result listing what Start would copy, update and delete"></td>
 <td width="50%"><img src="screenshots/mirror-review.png" alt="Review window shown before a Mirror job deletes files"></td>
-<td width="50%"><img src="screenshots/progress.png" alt="Live progress window for a running job"></td>
 </tr>
 <tr>
+<td align="center"><sub>Preview says in plain words what Start will do</sub></td>
 <td align="center"><sub>Delete review before a Mirror or Move job runs</sub></td>
-<td align="center"><sub>Live progress with percentage, speed and time left</sub></td>
+</tr>
+<tr>
+<td colspan="2"><img src="screenshots/progress.png" alt="Live progress window for a running job"></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><sub>Live progress with percentage, speed and time left</sub></td>
 </tr>
 </table>
 
@@ -56,7 +62,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 1. Download [`RoboCopyStudioPro.ps1`](RoboCopyStudioPro.ps1) and save it to its own folder, for example `C:\Tools\RoboCopyStudioPro`.
 2. If Windows reports that the script is not digitally signed, right-click it, choose **Properties**, select **Unblock**, and click **OK**.
 3. Right-click `RoboCopyStudioPro.ps1` and choose **Run with PowerShell**.
-4. Click **New job**, select a source and destination, click **Simulate** to preview the result, then click **Save and run**.
+4. Click **New job**, select a source and destination, click **Preview** to see what will happen, then click **Save and run**.
 
 The application stores its jobs, settings and history in a `RoboCopyStudioPro-Data` folder created beside the script on first run. Nothing is installed and the registry is not modified.
 
@@ -75,7 +81,7 @@ The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)
 
 ## Versioning
 
-The current release is **1.4.4** (December 24, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.4.5** (December 27, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
 To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 
