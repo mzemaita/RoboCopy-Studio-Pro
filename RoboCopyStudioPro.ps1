@@ -69,7 +69,7 @@ if (-not $LibraryOnly -and $RunJob -le 0 -and -not $env:RCS_LAUNCHER) {
 $script:AppName    = 'RoboCopy Studio Pro'
 # ---- VERSION: the single source of truth. Change both lines together and add a matching CHANGELOG.md entry
 # ---- ("## [X.Y.Z] - YYYY-MM-DD") in CHANGELOG.md. Change both together.
-$script:AppVersion     = '1.4.6'
+$script:AppVersion     = '1.4.7'
 $script:AppReleaseDate = '2026-12-27'
 function Get-RcsVersionText { return "v$script:AppVersion ($script:AppReleaseDate)" }
 $script:IsPS5      = $PSVersionTable.PSVersion.Major -lt 6
@@ -244,6 +244,8 @@ function New-RcsDefaultSettings {
         TaskOnlySignedIn     = $true     # for a user account: run only while it's signed in (no password stored)
         SameDestinationGuard = $true
         StartElevated        = $true     # ask to start as administrator on every launch (off: only when a schedule needs it)
+        CheckUpdates         = $true     # look for a newer release on GitHub when the app opens
+        SkipVersion          = ''        # a release the user chose to skip
         HistoryKeepDays      = 365
         AutoBackupDays       = 0
         BackupFolder         = (Join-Path $script:DataDir 'Backups')
@@ -2301,6 +2303,24 @@ $script:RcsMainXaml = @'
             </Grid>
           </Viewbox>
         </Button>
+        <Button x:Name="BtnUpdate" DockPanel.Dock="Right" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,12,0" Height="30" Padding="10,0,12,0" Cursor="Hand" ToolTip="See what's new and install it">
+          <Button.Template>
+            <ControlTemplate TargetType="{x:Type Button}">
+              <Border x:Name="b" CornerRadius="15" BorderThickness="1" BorderBrush="{DynamicResource AccentBrush}" Background="{DynamicResource AccentSoftBrush}" Padding="{TemplateBinding Padding}">
+                <ContentPresenter VerticalAlignment="Center"/>
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource SelectBrush}"/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Button.Template>
+          <StackPanel Orientation="Horizontal">
+            <Viewbox Width="15" Height="15" Margin="0,0,7,0"><Canvas Width="24" Height="24">
+              <Path Data="M 12,4 L 12,15 M 7,10 L 12,15 L 17,10 M 5,20 L 19,20" Stroke="{DynamicResource AccentBrush}" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+            </Canvas></Viewbox>
+            <TextBlock x:Name="TxtUpdateBtn" Text="Update available" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
         <TextBlock x:Name="TxtHeaderStatus" DockPanel.Dock="Right" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0"/>
       </DockPanel>
     </Border>
@@ -2532,7 +2552,7 @@ $script:RcsMainXaml = @'
                 <TextBlock Style="{StaticResource H2}" Text="Defaults"/>
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="230"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+                  <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
                   <TextBlock Grid.Row="0" Text="Run up to this many jobs at once" VerticalAlignment="Center"/>
                   <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Margin="0,3">
                     <TextBox x:Name="TxtMaxConc" Width="60"/><TextBlock Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="8,0,0,0" Text="applies to manual and scheduled runs"/>
@@ -2554,6 +2574,13 @@ $script:RcsMainXaml = @'
                   </ComboBox>
                   <CheckBox Grid.Row="7" Grid.ColumnSpan="2" x:Name="ChkDestGuard" Content="Never run two jobs that write to the same destination at the same time"/>
                   <CheckBox Grid.Row="8" Grid.ColumnSpan="2" x:Name="ChkAlwaysAdmin" Margin="0,6,0,0" Content="Start as administrator (recommended: Windows asks each time the app opens, and schedules can always be saved). Off: only when a schedule runs as Local System or another account."/>
+                  <StackPanel Grid.Row="9" Grid.ColumnSpan="2" Margin="0,6,0,0">
+                    <CheckBox x:Name="ChkCheckUpdates" Content="Check GitHub for a new version when the app opens (reads only the public release list; nothing about you or your jobs is sent)"/>
+                    <StackPanel x:Name="PanelSkipped" Orientation="Horizontal" Margin="24,2,0,0" Visibility="Collapsed">
+                      <TextBlock x:Name="TxtSkipped" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
+                      <TextBlock x:Name="LnkUnskip" Text="Show it again" Margin="8,0,0,0" VerticalAlignment="Center" Cursor="Hand" Foreground="{DynamicResource AccentBrush}" TextDecorations="Underline"/>
+                    </StackPanel>
+                  </StackPanel>
                 </Grid>
               </StackPanel>
             </Border>
@@ -3465,6 +3492,7 @@ $script:RcsAboutXaml = @'
                Text="Portable: no installer, service or registry. A front end for Microsoft Robocopy; Robocopy is not a backup and can't undo deletions."/>
     <StackPanel Margin="28,16,28,22">
       <WrapPanel>
+        <Button x:Name="BtnCheckUpdates" Style="{StaticResource Outline}" Content="Check for updates" Margin="0,0,8,8"/>
         <Button x:Name="BtnShortcut" Content="Create desktop shortcut" Margin="0,0,8,8"/>
         <Button x:Name="BtnData" Content="Open data folder" Margin="0,0,8,8"/>
         <Button x:Name="BtnElevate" Content="Restart as administrator" Margin="0,0,0,8" ToolTip="Needed to create scheduled jobs and for open-file (VSS) copies"/>
@@ -3487,11 +3515,392 @@ function Show-RcsAbout {
     $w.FindName('TxtApp').Text = (Get-RcsScriptPath)
     $w.FindName('TxtData').Text = $script:DataDir
     $w.FindName('BtnData').Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $script:DataDir + '"') })
+    $w.FindName('BtnCheckUpdates').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close(); Show-RcsToast 'Checking GitHub for a new version…'; Start-RcsUpdateCheck $true })
     $w.FindName('BtnShortcut').Add_Click({ Invoke-RcsUi { $p = New-RcsDesktopShortcut; Show-RcsToast "Desktop shortcut created: $p" 'Ok' } })
     if (Test-RcsIsAdmin) { $w.FindName('BtnElevate').Visibility = 'Collapsed' }
     $w.FindName('BtnElevate').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close(); Restart-RcsAsAdmin })
     $w.FindName('BtnClose').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close() })
     [void]$w.ShowDialog()
+}
+#endregion
+
+#region ===== Updates: check GitHub, show what's new, download, swap and restart =====
+# The check reads the public release list of the GitHub repository (nothing about the user or their jobs is sent).
+# It runs in the background, so the window never waits on it, and a failure (offline, blocked) stays silent
+# unless the user asked. Install downloads the same kind of file that is running (the portable exe or the .ps1),
+# checks it, swaps it in (the old one kept as .old until the new version has started), and restarts.
+$script:RcsRepo = 'mzemaita/RoboCopy-Studio-Pro'
+
+# For testing only: a file "update-feed.txt" in the data folder can point the check at another release list
+# (for example a file:// URL). Normal use never has this file.
+function Get-RcsUpdateFeedUrl {
+    try {
+        $f = Join-Path $script:DataDir 'update-feed.txt'
+        if (Test-Path -LiteralPath $f) { $u = ([string](Get-Content -LiteralPath $f -TotalCount 1)).Trim(); if ($u) { return $u } }
+    } catch {}
+    return "https://api.github.com/repos/$script:RcsRepo/releases?per_page=30"
+}
+
+function ConvertTo-RcsVersion([string]$Text) {
+    $t = ([string]$Text).Trim() -replace '^[vV]', ''
+    if ($t -match '^(\d+(\.\d+){1,3})') { try { return [version]$Matches[1] } catch {} }
+    return $null
+}
+
+# What to replace: the portable exe when started from it, otherwise this script.
+function Get-RcsUpdateTarget {
+    if ($env:RCS_LAUNCHER -and (Test-Path -LiteralPath $env:RCS_LAUNCHER)) {
+        return [pscustomobject]@{ Kind = 'exe'; Path = $env:RCS_LAUNCHER; Asset = 'RoboCopyStudioPro.exe' }
+    }
+    return [pscustomobject]@{ Kind = 'ps1'; Path = (Get-RcsScriptPath); Asset = 'RoboCopyStudioPro.ps1' }
+}
+
+# Picks the newest published release that is newer than Current and has the file we need; collects the notes of
+# every release newer than Current, newest first. Returns $null when there's nothing newer.
+function Select-RcsUpdate($Releases, [string]$Current, [string]$AssetName, [switch]$RequireGitHub) {
+    $cur = ConvertTo-RcsVersion $Current
+    if (-not $cur) { return $null }
+    $newer = @(@($Releases) | Where-Object { $_ -and -not $_.draft -and -not $_.prerelease } |
+        ForEach-Object { $v = ConvertTo-RcsVersion ([string]$_.tag_name); if ($v -and $v -gt $cur) { [pscustomobject]@{ V = $v; R = $_ } } } |
+        Sort-Object V -Descending)
+    if (-not $newer.Count) { return $null }
+    $pick = $null; $asset = $null
+    foreach ($n in $newer) {
+        $a = @($n.R.assets) | Where-Object { [string]$_.name -eq $AssetName } | Select-Object -First 1
+        if ($a) { $pick = $n; $asset = $a; break }
+    }
+    if (-not $pick) { return $null }
+    $notes = foreach ($n in $newer) {
+        if ($n.V -gt $pick.V) { continue }
+        $d = ''; try { $d = ([datetime]$n.R.published_at).ToLocalTime().ToString('MMM d, yyyy') } catch {}
+        [pscustomobject]@{ Version = $n.V.ToString(); Date = $d; Body = (ConvertFrom-RcsReleaseMarkdown ([string]$n.R.body)) }
+    }
+    $digest = ''
+    if ($asset.PSObject.Properties['digest'] -and ([string]$asset.digest) -match '^sha256:([0-9a-fA-F]{64})$') { $digest = $Matches[1].ToLower() }
+    if ($RequireGitHub) {   # the real feed: the file must come from GitHub and have a checksum to compare with
+        $u = $null; try { $u = [uri][string]$asset.browser_download_url } catch {}
+        if (-not $digest -or -not $u -or $u.Scheme -ne 'https' -or $u.Host -notmatch '^(github\.com|([a-z0-9-]+\.)?githubusercontent\.com)$') { return $null }
+    }
+    return [pscustomobject]@{
+        Version = $pick.V.ToString(); Tag = [string]$pick.R.tag_name; Url = [string]$pick.R.html_url
+        Date = (@($notes)[0]).Date; Notes = @($notes)
+        AssetName = $AssetName; AssetUrl = [string]$asset.browser_download_url; AssetSize = [long]$asset.size; AssetSha256 = $digest
+    }
+}
+
+# Release notes are Markdown; show them as plain text.
+function ConvertFrom-RcsReleaseMarkdown([string]$Text) {
+    $lines = foreach ($l in (([string]$Text) -replace "`r", '') -split "`n") {
+        $x = $l -replace '\*\*', '' -replace '`', '' -replace '(?<![\w*])\*([^*\n]+)\*', '$1'
+        $x = $x -replace '\[([^\]]+)\]\([^)]+\)', '$1'
+        if ($x -match '^\s*#+\s*(.+)$') { $x = $Matches[1].Trim() }
+        elseif ($x -match '^(\s*)[-*]\s+(.*)$') { $x = $Matches[1] + '•  ' + $Matches[2] }
+        $x
+    }
+    return (($lines -join "`n") -replace "`n{3,}", "`n`n").Trim()
+}
+
+# Runs in a background runspace: fetch text from a URL, or download it to a file. WebClient handles https and file://
+# and uses the system proxy with the user's own sign-in.
+$script:RcsWebBlock = {
+    param([string]$Url, [string]$OutFile)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $wc = New-Object System.Net.WebClient
+    try {
+        $wc.Headers['User-Agent'] = 'RoboCopyStudioPro-UpdateCheck'
+        if ($Url -match '^https://api\.github\.com/') { $wc.Headers['Accept'] = 'application/vnd.github+json' }
+        try { if ($wc.Proxy) { $wc.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch {}
+        $wc.Encoding = [Text.Encoding]::UTF8
+        if ($OutFile) { $wc.DownloadFile($Url, $OutFile); return @{ Ok = $true } }
+        return @{ Ok = $true; Text = $wc.DownloadString($Url) }
+    } catch {
+        $m = $_.Exception.Message; if ($_.Exception.InnerException) { $m = $_.Exception.InnerException.Message }
+        return @{ Ok = $false; Error = $m }
+    } finally { $wc.Dispose() }
+}
+
+function Start-RcsBackgroundWeb([string]$Url, [string]$OutFile = '') {
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($script:RcsWebBlock).AddArgument($Url).AddArgument($OutFile)
+    return [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke(); OutFile = $OutFile }
+}
+function Receive-RcsBackgroundWeb($Job) {
+    try { $r = @($Job.PS.EndInvoke($Job.Handle)) | Select-Object -Last 1 } catch { $r = @{ Ok = $false; Error = $_.Exception.Message } }
+    finally { try { $Job.PS.Dispose() } catch {} }
+    if (-not $r) { $r = @{ Ok = $false; Error = 'No answer.' } }
+    return $r
+}
+
+# Starts a check. Manual (About > Check for updates): always opens the result, even "up to date" or an error.
+function Start-RcsUpdateCheck([bool]$Manual = $false) {
+    if ($script:RcsUpdateCheck) { if ($Manual) { $script:RcsUpdateCheck.Manual = $true }; return }   # one already running: it answers
+    $script:RcsUpdateCheck = [pscustomobject]@{ Job = (Start-RcsBackgroundWeb (Get-RcsUpdateFeedUrl)); Manual = $Manual }
+    if (-not $script:RcsUpdateTimer) {
+        $script:RcsUpdateTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:RcsUpdateTimer.Interval = [TimeSpan]::FromMilliseconds(400)
+        $script:RcsUpdateTimer.Add_Tick({ try { Complete-RcsUpdateCheck } catch { $script:RcsUpdateCheck = $null; $script:RcsUpdateTimer.Stop() } })
+    }
+    $script:RcsUpdateTimer.Start()
+}
+
+function Complete-RcsUpdateCheck {
+    $c = $script:RcsUpdateCheck
+    if (-not $c) { $script:RcsUpdateTimer.Stop(); return }
+    if (-not $c.Job.Handle.IsCompleted) { return }
+    $script:RcsUpdateTimer.Stop(); $script:RcsUpdateCheck = $null
+    $r = Receive-RcsBackgroundWeb $c.Job
+    if (-not $r.Ok) { if ($c.Manual) { Show-RcsToast "Couldn't check for updates: $($r.Error)" 'Warn' }; return }
+    $info = $null
+    $official = ((Get-RcsUpdateFeedUrl) -like 'https://api.github.com/*')
+    try { $info = Select-RcsUpdate ($r.Text | ConvertFrom-Json) $script:AppVersion (Get-RcsUpdateTarget).Asset -RequireGitHub:$official }
+    catch { if ($c.Manual) { Show-RcsToast "Couldn't read the release list: $($_.Exception.Message)" 'Warn' }; return }
+    $script:RcsUpdateInfo = $info
+    if (-not $info) {
+        if ($script:M -and $script:M['BtnUpdate']) { $script:M.BtnUpdate.Visibility = 'Collapsed' }
+        if ($c.Manual) { Show-RcsToast "You're on the latest version ($script:AppVersion)." 'Ok' }
+        return
+    }
+    $skipped = ([string]$script:Settings.SkipVersion -eq $info.Version)
+    if ($c.Manual) { Show-RcsUpdateDialog; return }
+    if ($skipped) { return }
+    $script:M.TxtUpdateBtn.Text = "Update available: $($info.Version)"
+    $script:M.BtnUpdate.Visibility = 'Visible'
+    Show-RcsToast "Version $($info.Version) is available (you have $script:AppVersion). Click Update available at the top to see what's new." 'Info' 8
+}
+
+$script:RcsUpdateXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Update available — RoboCopy Studio Pro" Width="720" Height="640" MinWidth="560" MinHeight="460"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip" ShowInTaskbar="False">
+  <DockPanel Margin="22">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+      <Border Width="44" Height="44" CornerRadius="10" Background="{DynamicResource AccentSoftBrush}" Margin="0,0,14,0" VerticalAlignment="Top">
+        <Viewbox Width="24" Height="24"><Canvas Width="24" Height="24">
+          <Path Data="M 12,4 L 12,15 M 7,10 L 12,15 L 17,10 M 5,20 L 19,20" Stroke="{DynamicResource AccentBrush}" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+        </Canvas></Viewbox>
+      </Border>
+      <StackPanel>
+        <TextBlock x:Name="TxtUpTitle" FontSize="19" FontWeight="Bold" TextWrapping="Wrap" Text="A new version of RoboCopy Studio Pro is available"/>
+        <TextBlock x:Name="TxtUpVersions" Style="{StaticResource Muted}" FontSize="13" Margin="0,2,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </DockPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
+      <Button x:Name="BtnUpSkip" DockPanel.Dock="Left" Content="Skip this version"/>
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="BtnUpLater" Content="Later" MinWidth="90" Margin="0,0,8,0" IsCancel="True"/>
+        <Button x:Name="BtnUpInstall" Style="{StaticResource Primary}" Content="Download and install" MinWidth="170"/>
+      </StackPanel>
+      <Border/>
+    </DockPanel>
+    <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,12,0,0">
+      <StackPanel>
+        <StackPanel x:Name="PanelUpAbout">
+          <TextBlock FontWeight="SemiBold" Text="What Download and install does"/>
+          <TextBlock x:Name="TxtUpWhat" Style="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        </StackPanel>
+        <StackPanel x:Name="PanelUpProgress" Visibility="Collapsed">
+          <ProgressBar x:Name="PbUp" Minimum="0" Maximum="100" Margin="0,2,0,10"/>
+          <TextBlock x:Name="TxtUpStep1" Margin="0,2"/>
+          <TextBlock x:Name="TxtUpStep2" Margin="0,2"/>
+          <TextBlock x:Name="TxtUpStep3" Margin="0,2"/>
+          <TextBlock x:Name="TxtUpStep4" Margin="0,2"/>
+        </StackPanel>
+        <TextBlock x:Name="TxtUpError" Visibility="Collapsed" Foreground="{DynamicResource DangerBrush}" TextWrapping="Wrap" Margin="0,8,0,0"/>
+      </StackPanel>
+    </Border>
+    <Border Style="{StaticResource Card}" Padding="0">
+      <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="16,10,16,10">
+          <TextBlock x:Name="LnkUpGitHub" DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="12" Cursor="Hand" Foreground="{DynamicResource AccentBrush}" TextDecorations="Underline" Text="View on GitHub"/>
+          <TextBlock FontWeight="SemiBold" FontSize="14" Text="What's new"/>
+        </DockPanel>
+        <Border DockPanel.Dock="Top" Height="1" Background="{DynamicResource LineBrush}"/>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16,10,16,12">
+          <ItemsControl x:Name="ListUpNotes">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Margin="0,0,0,14">
+                  <TextBlock FontWeight="Bold" Foreground="{DynamicResource AccentBrush}" Text="{Binding Heading}"/>
+                  <TextBlock Text="{Binding Body}" TextWrapping="Wrap" Margin="0,4,0,0" LineHeight="19"/>
+                </StackPanel>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+      </DockPanel>
+    </Border>
+  </DockPanel>
+</Window>
+'@
+
+function Show-RcsUpdateDialog {
+    $info = $script:RcsUpdateInfo
+    if (-not $info -or $script:RcsInstallBusy) { return }
+    $w = New-RcsWindow $script:RcsUpdateXaml
+    $w.Owner = $script:Main
+    $w.Add_Closing({ param($s, $e) if ($script:RcsInstallBusy) { $e.Cancel = $true } })   # not while it's downloading or swapping
+    $w.FindName('TxtUpVersions').Text = "You have $script:AppVersion  →  latest is $($info.Version)" + $(if ($info.Date) { " (released $($info.Date))" } else { '' })
+    $w.FindName('ListUpNotes').ItemsSource = @($info.Notes | ForEach-Object { [pscustomobject]@{ Heading = "$($_.Version)" + $(if ($_.Date) { "  ·  $($_.Date)" } else { '' }); Body = $(if ($_.Body) { $_.Body } else { 'No notes for this version.' }) } })
+    $size = $(if ($info.AssetSize -gt 0) { " ($(Format-RcsBytes $info.AssetSize))" } else { '' })
+    $w.FindName('TxtUpWhat').Text = "Downloads $($info.AssetName)$size from the GitHub release, checks it, replaces the one you're running, closes this window and opens the new version. Your jobs, settings and history stay as they are; scheduled jobs use the new version from their next run."
+    $w.FindName('LnkUpGitHub').Add_MouseLeftButtonUp({ if ($script:RcsUpdateInfo.Url) { Start-Process $script:RcsUpdateInfo.Url } })
+    $w.FindName('BtnUpSkip').Add_Click({
+        $script:Settings.SkipVersion = $script:RcsUpdateInfo.Version; Save-RcsSettings
+        $script:M.BtnUpdate.Visibility = 'Collapsed'
+        Show-RcsToast "Skipped $($script:RcsUpdateInfo.Version). You'll be told when a newer version comes out." 'Ok'
+        ([System.Windows.Window]::GetWindow($this)).Close()
+    })
+    $w.FindName('BtnUpLater').Add_Click({ ([System.Windows.Window]::GetWindow($this)).Close() })
+    $w.FindName('BtnUpInstall').Add_Click({ Install-RcsUpdate ([System.Windows.Window]::GetWindow($this)) })
+    [void]$w.ShowDialog()
+}
+
+function Set-RcsUpdateStep($W, [int]$N, [string]$State, [string]$Text) {
+    $g = switch ($State) { 'done' { '✓  ' } 'now' { '●  ' } 'fail' { '✕  ' } default { '○  ' } }
+    $tb = $W.FindName("TxtUpStep$N"); $tb.Text = $g + $Text
+    $tb.FontWeight = $(if ($State -eq 'now') { 'SemiBold' } else { 'Normal' })
+    $key = switch ($State) { 'done' { 'OkBrush' } 'fail' { 'DangerBrush' } 'now' { 'TextBrush' } default { 'MutedBrush' } }
+    $b = $W.TryFindResource($key); if ($b) { $tb.Foreground = $b }
+}
+
+function Stop-RcsUpdateInstall($W, [string]$Why) {
+    $script:RcsInstallBusy = $false
+    $e = $W.FindName('TxtUpError'); $e.Text = $Why; $e.Visibility = 'Visible'
+    foreach ($n in 'BtnUpInstall', 'BtnUpLater', 'BtnUpSkip') { $W.FindName($n).IsEnabled = $true }
+    $W.FindName('BtnUpInstall').Content = 'Try again'
+}
+
+# Step 1 (download) runs in the background; a timer shows progress and moves on when it's done.
+function Install-RcsUpdate($W) {
+    $info = $script:RcsUpdateInfo
+    if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) {
+        Stop-RcsUpdateInstall $W 'Jobs are running in this window. Let them finish or stop them, then click Download and install again.'; return
+    }
+    $t = Get-RcsUpdateTarget
+    $dir = Split-Path -Parent $t.Path
+    if (-not (Test-RcsWritable $dir)) {
+        Stop-RcsUpdateInstall $W "Can't write to $dir, so the update can't be installed here. Download $($info.AssetName) from the release page (View on GitHub) and replace the file yourself, or start the app as administrator."; return
+    }
+    if ($script:RcsInstallBusy) { return }
+    $script:RcsInstallBusy = $true
+    foreach ($n in 'BtnUpInstall', 'BtnUpLater', 'BtnUpSkip') { $W.FindName($n).IsEnabled = $false }
+    $W.FindName('TxtUpError').Visibility = 'Collapsed'
+    $W.FindName('PanelUpAbout').Visibility = 'Collapsed'; $W.FindName('PanelUpProgress').Visibility = 'Visible'
+    $W.Title = "Installing $($info.Version) — RoboCopy Studio Pro"
+    Set-RcsUpdateStep $W 1 'now' "Downloading $($info.AssetName)…"
+    Set-RcsUpdateStep $W 2 'todo' 'Check the file'
+    Set-RcsUpdateStep $W 3 'todo' 'Replace the old file'
+    Set-RcsUpdateStep $W 4 'todo' 'Restart with the new version'
+    $tmp = $t.Path + '.download'
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    $script:RcsInstall = [pscustomobject]@{ W = $W; Target = $t; Tmp = $tmp; Job = (Start-RcsBackgroundWeb $info.AssetUrl $tmp) }
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $timer.Add_Tick({
+        $i = $script:RcsInstall
+        try {
+            $len = 0; try { $len = (Get-Item -LiteralPath $i.Tmp -ErrorAction Stop).Length } catch {}
+            if ($script:RcsUpdateInfo.AssetSize -gt 0) { $i.W.FindName('PbUp').Value = [math]::Min(60, 60 * $len / $script:RcsUpdateInfo.AssetSize) }
+            if (-not $i.Job.Handle.IsCompleted) { return }
+            $this.Stop()
+            Complete-RcsUpdateInstall
+        } catch { $this.Stop(); Stop-RcsUpdateInstall $i.W "The update failed: $($_.Exception.Message)" }
+    })
+    $timer.Start()
+}
+
+# Checks a downloaded file before it's used: size and SHA-256 from GitHub when known, and the version it claims.
+function Test-RcsUpdateFile([string]$Path, $Info, [string]$Kind) {
+    if (-not (Test-Path -LiteralPath $Path)) { return 'the download is missing' }
+    $len = (Get-Item -LiteralPath $Path).Length
+    if ($len -lt 50KB) { return "the download is too small ($len bytes)" }
+    if ($Info.AssetSize -gt 0 -and $len -ne $Info.AssetSize) { return "the download is $len bytes, GitHub lists $($Info.AssetSize)" }
+    if ($Info.AssetSha256) {
+        $h = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
+        if ($h -ne $Info.AssetSha256) { return "its SHA-256 doesn't match GitHub's" }
+    }
+    if ($Kind -eq 'exe') {
+        $fv = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        $v = ConvertTo-RcsVersion ([string]$fv.ProductVersion)
+        if (-not $v -or $v -ne (ConvertTo-RcsVersion $Info.Version)) { return "it says it's version '$($fv.ProductVersion)', not $($Info.Version)" }
+    } else {
+        $head = [IO.File]::ReadAllText($Path)
+        if ($head -notmatch "\`$script:AppVersion\s*=\s*'$([regex]::Escape($Info.Version))'") { return "it doesn't say it's version $($Info.Version)" }
+    }
+    return ''
+}
+
+# Swaps NewFile in for Target, keeping the old one as Target.old. Puts the old one back if anything fails.
+function Install-RcsUpdateFile([string]$Target, [string]$NewFile) {
+    $old = $Target + '.old'
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction Stop }
+    Move-Item -LiteralPath $Target -Destination $old -ErrorAction Stop
+    try { Move-Item -LiteralPath $NewFile -Destination $Target -ErrorAction Stop }
+    catch {
+        if (-not (Test-Path -LiteralPath $Target) -and (Test-Path -LiteralPath $old)) { Move-Item -LiteralPath $old -Destination $Target -ErrorAction SilentlyContinue }
+        throw
+    }
+    return $old
+}
+
+function Complete-RcsUpdateInstall {
+    $i = $script:RcsInstall; $W = $i.W; $info = $script:RcsUpdateInfo
+    $r = Receive-RcsBackgroundWeb $i.Job
+    if (-not $r.Ok) {
+        Remove-Item -LiteralPath $i.Tmp -Force -ErrorAction SilentlyContinue
+        Set-RcsUpdateStep $W 1 'fail' "Download failed"
+        Stop-RcsUpdateInstall $W "Couldn't download $($info.AssetName): $($r.Error). Nothing was changed."; return
+    }
+    Set-RcsUpdateStep $W 1 'done' "Downloaded $($info.AssetName) ($(Format-RcsBytes (Get-Item -LiteralPath $i.Tmp).Length))"
+    Set-RcsUpdateStep $W 2 'now' 'Checking the file…'; $W.FindName('PbUp').Value = 70
+    $bad = Test-RcsUpdateFile $i.Tmp $info $i.Target.Kind
+    if ($bad) {
+        Remove-Item -LiteralPath $i.Tmp -Force -ErrorAction SilentlyContinue
+        Set-RcsUpdateStep $W 2 'fail' 'The file failed its check'
+        Stop-RcsUpdateInstall $W "The downloaded file can't be used: $bad. It was deleted and nothing was changed."; return
+    }
+    Set-RcsUpdateStep $W 2 'done' $(if ($info.AssetSha256) { "Checked: SHA-256 matches GitHub, version $($info.Version)" } else { "Checked: size and version $($info.Version)" })
+    if (@($script:Runs.Values | Where-Object { -not $_.Finalized }).Count) {   # a job started during the download
+        Remove-Item -LiteralPath $i.Tmp -Force -ErrorAction SilentlyContinue
+        Set-RcsUpdateStep $W 3 'fail' 'Waiting: a job is running'
+        Stop-RcsUpdateInstall $W 'A job started while the update was downloading. Let it finish or stop it, then click Try again. Nothing was changed.'; return
+    }
+    Set-RcsUpdateStep $W 3 'now' 'Replacing the old file…'; $W.FindName('PbUp').Value = 85
+    try { $old = Install-RcsUpdateFile $i.Target.Path $i.Tmp }
+    catch {
+        Remove-Item -LiteralPath $i.Tmp -Force -ErrorAction SilentlyContinue
+        Set-RcsUpdateStep $W 3 'fail' 'Could not replace the file'
+        Stop-RcsUpdateInstall $W "Couldn't replace $($i.Target.Path): $($_.Exception.Message). Your current version is unchanged."; return
+    }
+    # The new version reads this when it opens, deletes the .old file and says it was updated.
+    try { @{ From = $script:AppVersion; To = $info.Version; Old = $old; At = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:DataDir 'update-done.json') -Encoding UTF8 } catch {}
+    Set-RcsUpdateStep $W 3 'done' "Replaced (the old file is kept as $(Split-Path -Leaf $old) until the new version starts)"
+    Set-RcsUpdateStep $W 4 'now' 'Restarting with the new version…'; $W.FindName('PbUp').Value = 100
+    $W.Dispatcher.Invoke([action]{}, 'Render')
+    # The new copy decides about administrator rights for itself, like a fresh start.
+    Remove-Item Env:RCS_NO_ELEVATE -ErrorAction SilentlyContinue; Remove-Item Env:RCS_LAUNCHER -ErrorAction SilentlyContinue
+    try {
+        if ($i.Target.Kind -eq 'exe') { Start-Process -FilePath $i.Target.Path -WorkingDirectory (Split-Path -Parent $i.Target.Path) }
+        else { $l = Get-RcsHiddenLaunch; Start-Process -FilePath $l.File -ArgumentList $l.Args -WindowStyle Hidden }
+    } catch {
+        Stop-RcsUpdateInstall $W "The new version is installed but didn't start: $($_.Exception.Message). Close this window and open RoboCopy Studio Pro again."; return
+    }
+    $script:RcsInstallBusy = $false
+    $W.Close()
+    $script:Main.Close()
+}
+
+# Called by the new version once its window is up: deletes the old file kept by the update and says so.
+function Complete-RcsUpdateAfterRestart {
+    $f = Join-Path $script:DataDir 'update-done.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $d = $null; try { $d = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json } catch {}
+    if (-not $d -or (ConvertTo-RcsVersion ([string]$d.To)) -ne (ConvertTo-RcsVersion $script:AppVersion)) { return $null }   # another version started: keep the backup
+    if ($d.Old -and (Test-Path -LiteralPath $d.Old)) { Remove-Item -LiteralPath $d.Old -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    if ([string]$script:Settings.SkipVersion) { $script:Settings.SkipVersion = ''; try { Save-RcsSettings } catch {} }
+    return $d
 }
 #endregion
 
@@ -4828,6 +5237,9 @@ function Update-RcsSettingsUi {
     $M.CmbSecretScope.SelectedIndex = $(if ($s.SecretScope -eq 'LocalMachine') { 1 } else { 0 })
     $M.ChkDestGuard.IsChecked = [bool]$s.SameDestinationGuard
     $M.ChkAlwaysAdmin.IsChecked = ($s.StartElevated -ne $false)
+    $M.ChkCheckUpdates.IsChecked = ($s.CheckUpdates -ne $false)
+    $M.PanelSkipped.Visibility = $(if ([string]$s.SkipVersion) { 'Visible' } else { 'Collapsed' })
+    $M.TxtSkipped.Text = "Skipped version: $($s.SkipVersion)"
     $M.TxtBackupDays.Text = [string]$s.AutoBackupDays; $M.TxtBackupFolder.Text = $s.BackupFolder
     $me = Get-RcsMyAccount
     $M.RbTaskMe.Content = "My account ($me) — uses my access to shares"
@@ -4861,6 +5273,7 @@ function Save-RcsSettingsUi {
     $s.SecretScope = $newScope
     $s.SameDestinationGuard = [bool]$M.ChkDestGuard.IsChecked
     $s.StartElevated = [bool]$M.ChkAlwaysAdmin.IsChecked
+    $s.CheckUpdates = [bool]$M.ChkCheckUpdates.IsChecked
     $s.AutoBackupDays = [Math]::Max(0, (ConvertTo-RcsInt $M.TxtBackupDays.Text 0)); $s.BackupFolder = $M.TxtBackupFolder.Text.Trim()
     $oldTask = "$($s.TaskAccount)|$($s.TaskOnlySignedIn)"
     $s.TaskAccount = $(if ($M.RbTaskMe.IsChecked) { Get-RcsMyAccount } elseif ($M.RbTaskUser.IsChecked -and $M.TxtTaskAccount.Text.Trim()) { $M.TxtTaskAccount.Text.Trim() } else { 'SYSTEM' })
@@ -4908,7 +5321,7 @@ function Show-RcsMainWindow {
     $w.Title = "$script:AppName  $(Get-RcsVersionText)"
     $M = @{}
     $names = 'NavJobs','NavHistory','NavSettings','BtnTheme','IcoMoon','IcoSun','BtnLogo','ImgLogo','BtnAbout','TxtHeaderStatus','PageJobs','PageHistory','PageSettings','TabsSettings',
-             'ToastBar','ToastGlyph','ToastText','BtnNewJob','BtnNewJob2','BtnStart','BtnStop','BtnPause','BtnSimulate','BtnProgress','BtnEdit','BtnToggle','TxtSearch','TxtSlots','TxtJobsFooter','GridJobs','EmptyJobs',
+             'ToastBar','ToastGlyph','ToastText','BtnUpdate','TxtUpdateBtn','ChkCheckUpdates','PanelSkipped','TxtSkipped','LnkUnskip','BtnNewJob','BtnNewJob2','BtnStart','BtnStop','BtnPause','BtnSimulate','BtnProgress','BtnEdit','BtnToggle','TxtSearch','TxtSlots','TxtJobsFooter','GridJobs','EmptyJobs',
              'MnuNew','MnuStart','MnuStop','MnuPause','MnuProgress','MnuSimulate','MnuEdit','MnuDuplicate','MnuToggle','MnuScript','MnuCopyCmd','MnuExport','MnuImport','MnuExportJobs','MnuImportJobs','BtnImportJobs','BtnExportJobs','BtnImportJobs2','MnuReplace','MnuRefresh','MnuDelete',
              'TxtHistSearch','CmbHistRange','CmbHistResult','BtnHistPurge','BtnHistHtml','BtnHistCsv','GridHistory','MnuHistLog','MnuHistCmd','MnuHistRefresh',
              'RbTaskSystem','RbTaskUser','RbTaskMe','ChkTaskSignedIn','TxtTaskAccount','TxtTaskStatus','BtnTasksOff','BtnTasksOn','TxtMaxConc','TxtDefThreads','TxtDefRetries','TxtDefWait','TxtDefIpg',
@@ -4922,6 +5335,8 @@ function Show-RcsMainWindow {
         $M[$n] = $c
     }
     $script:M = $M
+    $M.BtnUpdate.Add_Click({ Invoke-RcsUi { Show-RcsUpdateDialog } })
+    $M.LnkUnskip.Add_MouseLeftButtonUp({ $script:Settings.SkipVersion = ''; Save-RcsSettings; $script:M.PanelSkipped.Visibility = 'Collapsed'; Show-RcsToast 'Checking GitHub for a new version…'; Start-RcsUpdateCheck $true })
     $M.ToastBar.Add_MouseLeftButtonUp({ if ($script:RcsToastTimer) { $script:RcsToastTimer.Stop() }; $script:M.ToastBar.Visibility = 'Collapsed' })
 
     # ---- navigation ----
@@ -5138,7 +5553,12 @@ function Show-RcsMainWindow {
     Update-RcsSettingsUi
     Update-RcsThemeIcon
     $script:Timer.Start()
-    $w.Add_ContentRendered({ Close-RcsSplash; $this.Activate() | Out-Null })
+    $w.Add_ContentRendered({
+        Close-RcsSplash; $this.Activate() | Out-Null
+        # Just updated? Remove the old file the update kept, and say so. Then look for a newer version, quietly.
+        try { $u = Complete-RcsUpdateAfterRestart; if ($u) { Show-RcsToast "Updated to $($script:AppVersion) (from $($u.From)). What's new is on the release page and in About." 'Ok' 8 } } catch {}
+        if ($script:Settings.CheckUpdates -ne $false) { try { Start-RcsUpdateCheck $false } catch {} }
+    })
     [void]$w.ShowDialog()
 }
 #endregion

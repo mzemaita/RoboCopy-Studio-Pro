@@ -7,7 +7,7 @@
 Build, validate, simulate, run and schedule file-copy jobs from one clear screen,<br>
 with no installer and no command-line syntax to memorise.
 
-![Version](https://img.shields.io/badge/version-1.4.6-0F6CBD)
+![Version](https://img.shields.io/badge/version-1.4.7-0F6CBD)
 ![Platform](https://img.shields.io/badge/platform-Windows-0F6CBD)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-0F6CBD)
 ![Install](https://img.shields.io/badge/install-none%20(portable)-2E7D32)
@@ -35,6 +35,7 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 | **Network credentials** | Save accounts for `\\server\share` paths; passwords are encrypted by Windows (DPAPI). |
 | **Run history** | Every run is recorded with its result, file counts and a plain-language explanation of the exit code. |
 | **Portable jobs** | Export jobs and import them on another computer. |
+| **Built-in updates** | Tells you when a newer version is on GitHub, shows what changed, then downloads, checks, installs and reopens it. |
 
 <table>
 <tr>
@@ -66,6 +67,30 @@ RoboCopy Studio Pro presents every Robocopy option with a clear name, checks eac
 
 The application stores its jobs, settings and history in a `RoboCopyStudioPro-Data` folder created beside the script on first run. Nothing is installed and the registry is not modified.
 
+## Updating
+
+From version 1.4.7 the app checks GitHub for a newer version when it opens.
+
+1. **Update available** appears at the top right.
+2. Click it to read what changed. Choose **Download and install**, **Later** or **Skip this version**.
+3. The app downloads the same kind of file you are running (`.exe` or `.ps1`), checks it against the SHA-256 GitHub lists and replaces your copy.
+4. The old window closes and the new version opens. Jobs, settings and history are kept.
+
+<table>
+<tr>
+<td width="50%"><img src="screenshots/update-available.png" alt="Update available button at the top of the main window"></td>
+<td width="50%"><img src="screenshots/update-window.png" alt="Update window with release notes and Download and install"></td>
+</tr>
+<tr>
+<td align="center"><sub>The app tells you</sub></td>
+<td align="center"><sub>Read what's new, then install (example version shown)</sub></td>
+</tr>
+</table>
+
+The old file is kept as `.old` until the new version has started. If a new version ever fails to start, rename that file back. To check by hand, use **About > Check for updates**; to turn the start-up check off, use **Settings > General**. The check reads only the public release list and sends nothing about you or your jobs.
+
+Version 1.4.6 and earlier have no update check: install 1.4.7 once by hand.
+
 ## Requirements
 
 | Component | Requirement |
@@ -81,9 +106,9 @@ The **[RoboCopy Studio Pro User Guide (PDF)](RoboCopy-Studio-Pro-User-Guide.pdf)
 
 ## Versioning
 
-The current release is **1.4.6** (December 27, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
+The current release is **1.4.7** (December 27, 2026). The version appears in the window title and the About window, and each entry in the run history records the version that performed it. Release notes are published on the [Releases](../../releases) page.
 
-To upgrade, replace `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
+To upgrade by hand, replace `RoboCopyStudioPro.exe` or `RoboCopyStudioPro.ps1` with the new version in the same folder. Existing jobs, settings and history are kept.
 
 ## Important
 
